@@ -1,0 +1,255 @@
+# Stream Gateway
+
+A small Go gateway (stdlib only) that exposes **one normalized API** over
+multiple streaming backends and proxies their HLS playback. A frontend picks a
+provider by name and gets identical response shapes.
+
+Currently wired providers:
+
+| Provider   | Catalog / episodes | Servers / streams | Playback | Notes |
+|------------|--------------------|-------------------|----------|-------|
+| `aniwatch` | aniwatchtv.ro REST | embed servers → resolver | MP4 + HLS + iframe fallback | resolves megaplay.su, kisskh, megaplay.buzz, vidtube.site, vidmoly.org, gogoanime.me.uk |
+| `aniyan`   | `/data/anime?slug=` | `/data/servers?chapter=` | HLS + iframe fallback | every server is a megaplay.buzz link, resolved by the aniwatch resolver |
+| `miruro`   | catalog v1 + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
+| `reanime`  | `/watch/{slug}/__data.json` | `/api/flix/{anilistId}/{ep}?mal=` | iframe embed | flixcloud.cc embeds (Cloudflare + WASM-encrypted HLS) |
+
+## Run
+
+```bash
+go run ./cmd/server            # PORT env, default 8080
+go test ./...
+```
+
+Then open http://localhost:8080. Pick a provider, enter an ID and hit
+**Load Episodes**.
+
+## Gateway API
+
+Provider is a path segment: `/api/{provider}/…`.
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/providers` | List providers + capabilities |
+| `GET /api/search?q=…` | Unified cross-provider search (parallel, deduped by normalized title, shows which providers have each title; `providers=a,b`, `page`, `per_page`) |
+| `GET /api/catalog?section=…` | Unified catalog browse (`trending`, `popular`, `latest`, `upcoming`, `new`, `top`), deduped across providers; `providers=a,b`, `page`, `per_page` |
+| `GET /api/{provider}/search?q=…` | Search anime by name → `{results, page, hasMore, total, …}` (`page`, `per_page`) |
+| `GET /api/{provider}/catalog?section=…` | Single-provider catalog section (same paging fields) |
+| `GET /api/{provider}/episodes/{animeId}` | Normalized episode list |
+| `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
+| `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
+| `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
+| `GET /` | Embedded test UI |
+
+Normalized shapes (`internal/provider`):
+
+```jsonc
+// episode
+{"number": 1, "id": "37611", "title": "Episode 1", "url": "https://…"}
+
+// server
+{"type": "sub", "track": "ssub", "name": "sun · icarus-2-1", "url": "https://…",
+ "headers": {"Referer": "https://ultracloud.cc/", "Origin": "https://ultracloud.cc"}}
+
+// stream
+{"source": "https://…/master.m3u8", "type": "hls", "tracks": [], "embed": "…",
+ "headers": {"Referer": "https://megaplay.buzz/"}}
+```
+
+## UI flow
+
+0. The home view loads the **Trending** unified catalog; tabs switch between
+   Trending / Popular / Latest / Upcoming, with Load more pagination.
+1. Search by name with scope **all providers** (unified, deduped by title) or a
+   single provider.
+2. Click a result → **detail view**: poster, title, format, year, status,
+   episode count, genres, synopsis, and the list of providers that have it.
+3. Pick a provider tab → episodes load for that provider.
+4. Pick an episode → servers load; the first server plays automatically
+   (HLS through `/api/hls`, MP4 directly, or iframe embed as fallback).
+5. `← Back to search` keeps the previous result list.
+
+Playback flow: `search?q=…` → pick a result `id` → `episodes` → pick an
+episode `id` → `servers` → pick a server → `stream` with its URL (and
+`referer`/`origin` from `server.headers`) → for `type:"hls"` load
+`/api/hls?url=<source>&ref=<headers.Referer>&org=<headers.Origin>` in hls.js.
+`type:"embed"` means use `<iframe src="server.url">` (or `stream.embed`).
+
+## IDs per provider
+
+Search results return the exact `id` that `episodes` expects, so the UI just
+passes it through. Under the hood:
+
+| Provider | Anime ID | Episode ID | Search source |
+|----------|----------|------------|---------------|
+| `aniwatch` | numeric animeId (e.g. `37608`) | numeric episode id (e.g. `37611`) | `/wp-json/v1/otakuthemes/search/suggestions?keyword=` HTML → each anime page's `data-animeid` |
+| `aniyan` | anime slug (e.g. `naruto-eybxz`) | chapter id (e.g. `16638`) | `/data/suggest?q=` |
+| `miruro` | 32-char miruro id, or numeric AniList id (auto-resolved) | `"{animeId}:{episodeNumber}"` | `/api/v1/anime?q=…&limit=15&is_adult=false` (XOR+gzip) |
+| `reanime` | anime slug (e.g. `black-clover-a3mdqg`) | `"{slug}:{episodeNumber}"` | `/search/__data.json?q=` (SvelteKit devalue) |
+
+## Provider notes
+
+### aniwatch
+
+Native API: `https://aniwatchtv.ro/wp-json/v1/otakuthemes/`
+(`episode/list/{animeId}`, `episode/servers?episodeId=…`). Server `data-hash`
+is base64 of the embed URL. Resolvers live in `internal/aniwatch`:
+
+- **Catalog:** home page HTML sections (Trending, Latest Episode, New On
+  Aniwatch, Top Upcoming) parsed into cards and enriched like search results.
+- **Search:** WordPress search API `/wp-json/wp/v2/search?search={q}&per_page=&page=`
+  returns paginated episode posts; episode URLs are collapsed to anime slugs,
+  mapped to anime pages (`data-animeid`), and enriched with poster, status and
+  episode count (`episode/list/{id}` `totalItems`, cached 10 min). Falls back
+  to `search/suggestions?keyword=` (top 5) if WP search fails.
+
+- **megaplay.su** → `megavid.buzz/…/source` JSON (MP4 + VTT) or embed page HLS.
+- **kisskh.megaplay.su** → `#player-payload` JSON (HLS).
+- **megaplay.buzz** / **vidtube.site** → embed page gives `data-id` + `base_url`;
+  `{base_url}stream/getSources?id=…` (needs `X-Requested-With`) returns caption
+  tracks plus AES-256-CBC `enc`; decrypt with zero-padded key
+  `i?LMTAx0Q6,:}50U` / IV `W0;27ToaUpl_P%'c` → HLS master (1080p/720p/480p).
+  CDN requires `Referer: https://<provider>/`.
+- **vidmoly.org** → JW Player config with signed HLS master (720p/480p);
+  CDN requires `Referer: https://vidmoly.org/`.
+- **gogoanime.me.uk** → iframe wrapper around megaplay.buzz (unwrapped).
+- **zokoanime.video** → player config is XOR+base64 (`otaku-embed-v1`), but its
+  CDN (`hls.dramahot.top`) answers Cloudflare 403 from this server, so it stays
+  on the iframe fallback.
+
+### miruro
+
+Captured in `miruro.to.har`. Two upstream generations are supported:
+
+- **Catalog v1 (primary):**
+  - `GET /api/v1/anime?q={query}&limit=15&is_adult=false` → search results
+  - `GET /api/v1/anime?anilist_id_in=<anilistId>&limit=100` → miruro title id
+  - `GET /api/v1/anime/{id}/episodes` → episodes (`kind:"regular"` only)
+  - `GET /api/v1/anime/{id}/episodes/{n}/play` → tracks/providers/servers/streams
+  - Responses are gzip-compressed JSON XORed with the ASCII key
+    `miruro/catalog`.
+- **Legacy (fallback, as captured):**
+  - `GET /api/sources?id=<animeId>&n=<episode>` → same play shape (plain JSON)
+  - `GET /watch/{id}/{slug}/__data.json?ep=1` → SvelteKit streamed devalue;
+    episode list under `episodesData` (resolved through `Promise` chunks).
+
+Miruro episode IDs in the gateway are `"{animeId}:{episodeNumber}"`. The
+episodes endpoint also accepts a numeric AniList id (resolved automatically),
+and an optional `?slug=` for the legacy watch-page fallback.
+
+Each miruro server carries CDN `headers` (`Referer`, `Origin`) that must be
+forwarded by `/api/hls`; the gateway returns them in `server.headers` and the
+UI passes them as `ref`/`org`.
+
+**Cloudflare caveat / graceful degradation:** miruro.to (and its mirrors) answer
+`403` challenge pages to this server's IP. The adapter surfaces that as a
+`502` with the upstream status; set `MIRURO_BASE` (e.g. a mirror or proxy
+origin) and optionally `MIRURO_COOKIE` / `MIRURO_UA` to point it at a
+reachable origin. Stream CDNs themselves are reachable and were verified
+through `/api/hls` using URLs from the HAR.
+
+When miruro itself is blocked, the provider degrades automatically instead of
+failing:
+
+- **Search** falls back to AniList GraphQL (`graphql.anilist.co`), returning
+  AniList-keyed IDs (e.g. `20` for Naruto).
+- **Episodes** for numeric AniList IDs use the matched provider's episode list
+  (real titles, IDs remapped to `"{anilistId}:{n}"`), falling back to AniList's
+  episode count when no provider matches.
+- **Servers** fall back to matching the AniList title against `aniyan` and
+  `aniwatch` (shared `internal/titlematch` scoring, exact/near-exact only),
+  returning that provider's servers prefixed with `aniyan ·` / `aniwatch ·`.
+  If no strict match exists, titles that start with the query (e.g.
+  `Doraemon (2005)` for `Doraemon`) are tried as a last-resort prefix fallback,
+  longest series first; episode lists still only use strict matches.
+  Playback then goes through the shared resolvers. Matches and servers are
+  cached for 5 minutes. Upstream 403 HTML challenge pages are reported as a
+  short `HTTP 403 (Cloudflare challenge; …)` message instead of raw HTML.
+- The real miruro path is still tried first and used whenever `MIRURO_BASE` is
+  reachable.
+
+### aniyan
+
+Captured in `aniyan.to.har` (assets + watch page) and completed from the live
+site JS (`/assets/js/pages/watch.js`, `at-api.js`):
+
+- **Catalog:** `/data/home` `lists` (`trending`, `top_week` → popular,
+  `latest_episode` → latest, `upcoming`, `new_release`, `top_day` → top)
+  resolved against the inline `anime` array.
+- **Search:** `GET /data/suggest?q={query}` → `anime[]` (`slug`, `title`,
+  `poster`, `type`, `year`, `ep_count`).
+- **Episodes:** `GET /data/anime?slug={slug}` → `anime.chapters[]`
+  (`id` = chapter id, `chapter_number`, `title`). Gateway episode IDs are the
+  chapter id; `anime` may be an object or a list (matched by `slug`).
+- **Servers:** `GET /data/servers?chapter={chapterId}` → `servers: {sub, dub,
+  hsub, raw: [{name, link, skip_data}]}`. `hsub`/`raw` are normalized to
+  `sub` and keep their original track name.
+- **Playback:** every `link` is a `https://megaplay.buzz/stream/...` URL and
+  is resolved by the shared megaplay.buzz resolver (AES `enc` → HLS master,
+  `Referer: https://megaplay.buzz/`).
+
+### reanime
+
+Captured in `reanime.cz.har` and re-verified live:
+
+- **Search:** `GET /search/__data.json?q={query}` → SvelteKit devalue with
+  `initial.results[]` (`anime_id`, `title`, `cover_image`, `format`, `status`,
+  `season_year`, `episodes`). The payload holds the whole result set, so
+  `page` / `per_page` are sliced locally (`total` from the payload).
+- **Episodes:** `GET /watch/{slug}/__data.json?ep=N` → SvelteKit single-line
+  devalue (`nodes[2].data`): `anime` (`anime_id`, `anilist_id`, `mal_id`,
+  `themoviedb_id`) and `episodes[]` (`episode_number`, `title`, `playable`).
+  Gateway episode IDs are `"{slug}:{episodeNumber}"`; non-playable entries are
+  skipped.
+- **Servers:** `GET /api/flix/{anilistId}/{ep}?mal={malId}` →
+  `servers[]` with `serverName` (HD-1/HD-2/H-SUB), `dataType`
+  (`sub`/`dub`/`s-sub`/`s-dub`) and `dataLink` (a flixcloud.cc embed).
+- **Playback:** `dataLink` is a `https://flixcloud.cc/e/{id}?v=N` embed. The
+  resolver returns it as `type:"embed"` with reanime's own `autoPlay`, `skI`,
+  `skO`, `project_r_ts` parameters. flixcloud sits behind a Cloudflare managed
+  challenge and encrypts its HLS manifest with rotating WASM-derived AES keys,
+  so direct extraction is not implemented — playback uses the iframe.
+
+## Environment
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `PORT` | `8080` | HTTP listen port |
+| `MIRURO_BASE` | `https://miruro.to` | Miruro origin (mirror / proxy) |
+| `MIRURO_COOKIE` | – | Cookie header (e.g. Cloudflare clearance) |
+| `MIRURO_UA` | desktop Chrome UA | User-Agent override |
+| `ANIYAN_BASE` | `https://aniyan.to` | Aniyan origin |
+| `ANIYAN_UA` | desktop Chrome UA | User-Agent override |
+| `REANIME_BASE` | `https://reanime.cz` | Reanime origin |
+| `REANIME_UA` | desktop Chrome UA | User-Agent override |
+| `HLS_ALLOWED_HOSTS` | – (any host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`) |
+| `UPSTREAM_RPS` | `8` | Per-host requests/second limit for metadata calls (search, episodes, servers, resolvers) |
+
+## Layout
+
+```
+cmd/server/main.go          entrypoint
+internal/provider/          normalized types + Provider interface
+internal/aniwatch/          aniwatch client, embed resolvers, adapter
+internal/aniyan/            aniyan client + adapter
+internal/miruro/            miruro client (catalog v1 + legacy), adapter
+internal/reanime/           reanime client (devalue __data.json + flix), adapter
+internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
+internal/httpx/             HTTP clients with per-host token-bucket rate limiting
+internal/hls/               playlist rewriter (carries Referer/Origin)
+internal/api/               gateway routes, HLS proxy, embedded UI
+```
+
+## Known limitations
+
+- `/api/hls` is an open proxy — add a host allowlist before public exposure.
+- Miruro live API is Cloudflare-blocked from this environment; logic is
+  covered by unit tests + HAR fixtures, CDN playback verified directly.
+- Miruro's `bee` provider config mentions segment rewriting (`proxy.rotate`,
+  `hls.segments.origin`, `hls.query`); not implemented — direct URLs are used.
+- Reanime playback is iframe-only: flixcloud.cc challenges this server with
+  Cloudflare and its HLS is WASM/AES encrypted. The embed URL is returned
+  decorated the same way reanime's own player does.
+- The supplied `reanime.cz.har` and `aniyan.to.har` files are truncated
+  mid-download; missing requests were recovered from the live sites' JS
+  (`at-api.js`, `watch.js`, `nodes_48…js`).
+- Signed stream URLs expire (~20–30 min); resolve per click, never cache.

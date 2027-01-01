@@ -1,0 +1,16 @@
+# HAR captures — large local debugging files, never commit
+*.har
+*.har.gz
+
+# Local binaries / build output
+/aniwatch-server
+/server
+/bin/
+*.exe
+*.test
+*.out
+
+# Local env / secrets / logs
+.env
+.env.*
+*.log
