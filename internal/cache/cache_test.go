@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -33,7 +34,8 @@ func TestGetPutExpiry(t *testing.T) {
 	}
 }
 
-func TestPutRefreshesExpiry(t *testing.T) {
+func TestPutRefreshesExpiryAndEvictionOrder(t *testing.T) {
+	// Refresh under the bound.
 	c := New[int](10, 50*time.Millisecond)
 	c.Put("k", 1)
 	time.Sleep(30 * time.Millisecond)
@@ -41,6 +43,26 @@ func TestPutRefreshesExpiry(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if v, ok := c.Get("k"); !ok || v != 2 {
 		t.Fatalf("refreshed entry = %v, %v", v, ok)
+	}
+
+	// Refresh at capacity must not evict a live entry and must move the
+	// refreshed key behind the older one in eviction order.
+	capc := New[int](2, time.Hour)
+	capc.Put("a", 1)
+	capc.Put("b", 2)
+	capc.Put("a", 3)
+	capc.Put("c", 4)
+	if capc.Len() != 2 {
+		t.Fatalf("len = %d, want 2", capc.Len())
+	}
+	if _, ok := capc.Get("a"); !ok {
+		t.Error("refreshed entry a should survive")
+	}
+	if _, ok := capc.Get("b"); ok {
+		t.Error("least-recently-written entry b should be evicted")
+	}
+	if v, ok := capc.Get("c"); !ok || v != 4 {
+		t.Errorf("new entry c = %v, %v", v, ok)
 	}
 }
 
@@ -114,5 +136,52 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	if c.Len() > 64 {
 		t.Errorf("len = %d exceeds bound", c.Len())
+	}
+}
+
+func BenchmarkCachePutAtCapacity(b *testing.B) {
+	c := New[int](500, time.Minute)
+	for i := 0; i < 500; i++ {
+		c.Put(strconv.Itoa(i), i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		key := strconv.Itoa(i % 500)
+		c.Put(key, i)
+		if _, ok := c.Get(key); !ok {
+			b.Fatal("missing key")
+		}
+	}
+}
+
+func TestGroupDoPanicReleasesKey(t *testing.T) {
+	var g Group[int]
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("panic did not reach the caller that ran fn")
+			}
+		}()
+		_, _ = g.Do("k", func() (int, error) { panic("boom") })
+	}()
+
+	// A panicking call must not leave the key behind: later Do calls would
+	// block forever waiting on a call that already unwound.
+	done := make(chan int, 1)
+	go func() {
+		v, err := g.Do("k", func() (int, error) { return 7, nil })
+		if err != nil {
+			t.Errorf("Do after panic = %v", err)
+		}
+		done <- v
+	}()
+	select {
+	case v := <-done:
+		if v != 7 {
+			t.Errorf("Do after panic = %d, want 7", v)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Do blocked: panicking call left its key in the group")
 	}
 }

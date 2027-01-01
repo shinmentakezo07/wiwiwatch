@@ -327,10 +327,19 @@ func TestBadURLsRejected(t *testing.T) {
 }
 
 func TestIndexServed(t *testing.T) {
+	h := New()
+	// SPA shell is served for the root and for client-side routes.
+	for _, path := range []string{"/", "/search?q=naruto", "/anime/aniwatch/1"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="root"`) {
+			t.Errorf("%s status=%d", path, rec.Code)
+		}
+	}
 	rec := httptest.NewRecorder()
-	New().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "providerSel") {
-		t.Errorf("index status=%d", rec.Code)
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/nope", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown api status = %d, want 404", rec.Code)
 	}
 }
 
@@ -387,5 +396,80 @@ func TestMiruroStreamDirectWithHeaders(t *testing.T) {
 	}
 	if got.Headers["Referer"] != "https://ultracloud.cc/" || got.Headers["Origin"] != "https://ultracloud.cc" {
 		t.Errorf("headers = %+v", got.Headers)
+	}
+}
+
+type panickyProvider struct{ *fakeProvider }
+
+func (p *panickyProvider) Search(context.Context, string, url.Values) (provider.SearchPage, error) {
+	panic("boom")
+}
+
+func TestUnifiedSearchSurvivesProviderPanic(t *testing.T) {
+	healthy := &fakeProvider{name: "ok", page: provider.SearchPage{
+		Results: []provider.SearchResult{{ID: "1", Title: "Naruto"}},
+	}}
+	s := &server{providers: map[string]provider.Provider{
+		"ok":  healthy,
+		"bad": &panickyProvider{&fakeProvider{name: "bad"}},
+	}}
+	rec := httptest.NewRecorder()
+	s.handleUnifiedSearch(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=naruto", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var body struct {
+		Results []unifiedResult   `json:"results"`
+		Errors  map[string]string `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Results) != 1 {
+		t.Errorf("results = %d, want 1 from the healthy provider", len(body.Results))
+	}
+	if !strings.Contains(body.Errors["bad"], "panic") {
+		t.Errorf("errors[bad] = %q, want a panic message", body.Errors["bad"])
+	}
+}
+
+func TestHLSRejectsRedirectOutsideAllowlist(t *testing.T) {
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "should not be reached")
+	}))
+	defer evil.Close()
+
+	// localhost is a different hostname from 127.0.0.1, so only the redirect
+	// check can stop the hop.
+	eu, _ := url.Parse(evil.URL)
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:"+eu.Port()+"/seg.ts", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	ru, _ := url.Parse(redirector.URL)
+	t.Setenv("HLS_ALLOWED_HOSTS", ru.Hostname())
+	h := New()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"/api/hls?url="+url.QueryEscape(redirector.URL+"/seg.ts"), nil))
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (redirect refused); body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestClientIPTrustProxy(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.1:5555"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
+
+	if got := clientIP(r); got != "10.0.0.1" {
+		t.Errorf("untrusted clientIP = %q, want the socket peer", got)
+	}
+	t.Setenv("HLS_TRUST_PROXY", "1")
+	if got := clientIP(r); got != "203.0.113.7" {
+		t.Errorf("trusted clientIP = %q, want the leftmost X-Forwarded-For entry", got)
 	}
 }

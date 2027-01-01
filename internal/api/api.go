@@ -4,15 +4,19 @@
 package api
 
 import (
+	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -31,14 +35,14 @@ import (
 	"aniwatchproxy/internal/titlematch"
 )
 
-//go:embed web/index.html
-var indexHTML []byte
+//go:embed all:web/dist
+var webDist embed.FS
 
 var (
 	digitsRe = regexp.MustCompile(`^\d+$`)
 	// No overall timeout (HLS segments stream until finished), but fail fast on
 	// dead upstreams instead of hanging handlers forever.
-	streamClient = &http.Client{Transport: &http.Transport{
+	streamTransport = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
@@ -47,7 +51,7 @@ var (
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
-	}}
+	}
 )
 
 type server struct {
@@ -69,6 +73,11 @@ type server struct {
 	// hlsLimiterOnce so zero-value test servers still limit.
 	hlsLimiter     *httpx.Limiter
 	hlsLimiterOnce sync.Once
+
+	// hlsClient fetches HLS playlists/segments; its redirect policy re-checks
+	// this server's host allowlist. Lazily initialized like hlsLimiter.
+	hlsClient     *http.Client
+	hlsClientOnce sync.Once
 }
 
 const (
@@ -119,10 +128,43 @@ func (s *server) clientLimiter() *httpx.Limiter {
 	return s.hlsLimiter
 }
 
+// hlsHTTPClient returns the client for HLS playback fetches. Redirects are
+// re-checked against the host allowlist: it only guards the URL we were asked
+// for, and the default policy would happily follow a hop to any host.
+func (s *server) hlsHTTPClient() *http.Client {
+	s.hlsClientOnce.Do(func() {
+		s.hlsClient = &http.Client{
+			Transport: streamTransport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if !s.hlsHostAllowed(req.URL.Hostname()) {
+					return errors.New("redirect to a host not allowed by HLS_ALLOWED_HOSTS")
+				}
+				return nil
+			},
+		}
+	})
+	return s.hlsClient
+}
+
 // clientIP returns the requester's address with any port stripped, for
 // per-client rate limiting. Falls back to the raw RemoteAddr if it has no
 // port (e.g. already just a host, or a malformed address).
+//
+// With HLS_TRUST_PROXY=1 the leftmost X-Forwarded-For entry wins: behind a
+// reverse proxy every request shares the proxy's address, which would collapse
+// the per-client throttle into one global bucket. Only enable it when the
+// gateway is not directly reachable, since the header is client-supplied.
 func clientIP(r *http.Request) string {
+	if os.Getenv("HLS_TRUST_PROXY") == "1" {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(first) != nil {
+				return first
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -241,8 +283,10 @@ func New() http.Handler {
 		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", handleIndex)
-	mux.HandleFunc("GET /index.html", handleIndex)
+	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusNotFound, "not found")
+	})
+	mux.HandleFunc("GET /", handleIndex)
 	mux.HandleFunc("GET /api/providers", s.handleProviders)
 	mux.HandleFunc("GET /api/search", s.handleUnifiedSearch)
 	mux.HandleFunc("GET /api/catalog", s.handleUnifiedCatalog)
@@ -272,9 +316,33 @@ func withRecover(next http.Handler) http.Handler {
 	})
 }
 
-func handleIndex(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(indexHTML)
+// handleIndex serves the built Vite SPA (embedded from web/dist) and falls
+// back to index.html so client-side routes work on refresh.
+func handleIndex(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if p == "" {
+		p = "index.html"
+	}
+	data, err := webDist.ReadFile("web/dist/" + p)
+	if err != nil {
+		if strings.HasPrefix(p, "assets/") {
+			http.NotFound(w, r)
+			return
+		}
+		data, err = webDist.ReadFile("web/dist/index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+		return
+	}
+	if strings.HasPrefix(p, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(data))
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -408,6 +476,13 @@ func (s *server) fetchPages(ctx context.Context, names []string, call func(ctx c
 	for _, n := range names {
 		p := s.providers[n]
 		go func(name string, p provider.Provider) {
+			// Recover per goroutine: withRecover only covers the request's own
+			// goroutine, so an unrecovered panic here would kill the process.
+			defer func() {
+				if rec := recover(); rec != nil {
+					ch <- outcome{name: name, err: fmt.Errorf("panic: %v", rec)}
+				}
+			}()
 			pg, err := call(ctx, name, p)
 			ch <- outcome{name: name, page: pg, err: err}
 		}(n, p)
@@ -759,7 +834,7 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	if rg := r.Header.Get("Range"); rg != "" {
 		req.Header.Set("Range", rg)
 	}
-	resp, err := streamClient.Do(req)
+	resp, err := s.hlsHTTPClient().Do(req)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -805,6 +880,11 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	if n, err := io.Copy(w, io.LimitReader(resp.Body, segCap)); err != nil {
 		log.Printf("hls: segment copy from %s: %v", u.Host, err)
 	} else if n == segCap {
-		log.Printf("hls: segment from %s hit the %d-byte cap, response truncated", u.Host, segCap)
+		// Probe one more byte: a segment of exactly segCap is fine, only a
+		// leftover byte means the cap really truncated it.
+		var probe [1]byte
+		if m, _ := resp.Body.Read(probe[:]); m > 0 {
+			log.Printf("hls: segment from %s hit the %d-byte cap, response truncated", u.Host, segCap)
+		}
 	}
 }
