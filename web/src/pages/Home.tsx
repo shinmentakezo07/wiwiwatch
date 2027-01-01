@@ -4,7 +4,7 @@ import { Flame, Play, Search, X } from 'lucide-react'
 import { AnimeRow, CatalogRow, RowHeading } from '../components/AnimeRow'
 import { Poster } from '../components/AnimeCard'
 import { buttonVariants, Skeleton } from '../components/ui'
-import { useCatalogSection } from '../lib/useCatalog'
+import { useCatalogSection, type CatalogState } from '../lib/useCatalog'
 import {
   historyToEpisode,
   historyToItem,
@@ -30,12 +30,9 @@ function detailTarget(item: UnifiedResult): string | null {
   return `/anime/${encodeURIComponent(target.provider)}/${encodeURIComponent(target.result.id)}`
 }
 
-function Hero() {
-  const trending = useCatalogSection('trending')
-  const featured = useMemo(
-    () => trending.items.filter((i) => i.image).slice(0, 5),
-    [trending.items],
-  )
+function Hero({ state }: { state: CatalogState }) {
+  const { items, loading, error, errors } = state
+  const featured = useMemo(() => items.filter((i) => i.image).slice(0, 5), [items])
   const [idx, setIdx] = useState(0)
   const [paused, setPaused] = useState(false)
   const count = featured.length
@@ -45,11 +42,13 @@ function Hero() {
   }, [count])
 
   useEffect(() => {
-    if (paused || count < 2) return
+    if (count < 2 || paused) return
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const id = window.setInterval(() => setIdx((i) => (i + 1) % count), 9000)
-    return () => window.clearInterval(id)
-  }, [paused, count])
+    // The timer restarts whenever the slide or pause state changes, matching
+    // the dot progress bar which remounts on the same key.
+    const id = window.setTimeout(() => setIdx((i) => (i + 1) % count), 9000)
+    return () => window.clearTimeout(id)
+  }, [count, idx, paused])
 
   const hero = featured[idx % Math.max(count, 1)]
   const heroLink = hero ? detailTarget(hero) : null
@@ -59,8 +58,6 @@ function Hero() {
       className="grain relative overflow-hidden border-b border-white/5"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
     >
       {hero?.image && (
         <>
@@ -68,15 +65,19 @@ function Hero() {
             src={hero.image}
             alt=""
             aria-hidden
-            className="absolute inset-0 h-full w-full scale-110 object-cover opacity-25 blur-3xl"
+            className="absolute inset-0 h-full w-full animate-kenburns object-cover opacity-30 grayscale blur-3xl"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-ink-950 via-ink-950/85 to-ink-950/30" />
           <div className="absolute inset-0 bg-gradient-to-t from-ink-950 via-transparent to-ink-950/40" />
+          <div
+            aria-hidden
+            className="absolute inset-0 bg-[radial-gradient(60%_80%_at_75%_40%,rgba(255,255,255,0.06),transparent_70%)]"
+          />
         </>
       )}
 
       <div className="relative mx-auto flex w-full max-w-[1440px] items-center px-4 py-10 md:min-h-[520px] md:px-8 md:py-16">
-        {trending.loading ? (
+        {loading ? (
           <div className="grid w-full items-center gap-10 md:grid-cols-[minmax(0,1fr)_auto]">
             <div>
               <Skeleton className="h-4 w-32 rounded-full" />
@@ -89,16 +90,22 @@ function Hero() {
           </div>
         ) : hero && heroLink ? (
           <div className="grid w-full items-center gap-10 md:grid-cols-[minmax(0,1fr)_auto]">
-            <div key={hero.normalizedTitle} className="max-w-2xl animate-fade-up">
-              <p className="flex items-center gap-2 text-sm font-medium text-coral-300">
-                <Flame className="h-4 w-4" />
+            <div key={hero.normalizedTitle} className="max-w-2xl">
+              <p className="flex animate-fade-up items-center gap-2.5 text-[11px] font-semibold uppercase tracking-[0.24em] text-mist-300">
+                <Flame className="h-3.5 w-3.5" />
                 Trending now
               </p>
-              <h1 className="mt-3 line-clamp-3 font-display text-4xl font-extrabold leading-[1.04] tracking-tight text-white sm:text-5xl lg:text-[3.5rem]">
+              <h1
+                className="mt-3 line-clamp-3 animate-hero-in font-display text-4xl font-extrabold leading-[1.04] tracking-tight text-white sm:text-5xl lg:text-[3.5rem]"
+                style={{ animationDelay: '60ms' }}
+              >
                 {hero.title}
               </h1>
 
-              <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-mist-300">
+              <div
+                className="mt-4 flex animate-fade-up flex-wrap items-center gap-2 text-xs text-mist-300"
+                style={{ animationDelay: '140ms' }}
+              >
                 {[
                   hero.format,
                   hero.year ? String(hero.year) : '',
@@ -117,16 +124,27 @@ function Hero() {
               </div>
 
               {hero.genres && hero.genres.length > 0 && (
-                <p className="mt-3 text-sm text-mist-400">{hero.genres.slice(0, 4).join(' / ')}</p>
+                <p
+                  className="mt-3 animate-fade-up text-sm text-mist-400"
+                  style={{ animationDelay: '190ms' }}
+                >
+                  {hero.genres.slice(0, 4).join(' / ')}
+                </p>
               )}
 
               {hero.description && (
-                <p className="mt-4 line-clamp-3 max-w-xl text-[15px] leading-relaxed text-mist-300">
+                <p
+                  className="mt-4 line-clamp-3 max-w-xl animate-fade-up text-[15px] leading-relaxed text-mist-300"
+                  style={{ animationDelay: '240ms' }}
+                >
                   {plainText(hero.description)}
                 </p>
               )}
 
-              <div className="mt-7 flex flex-wrap items-center gap-x-4 gap-y-3">
+              <div
+                className="mt-7 flex animate-fade-up flex-wrap items-center gap-x-4 gap-y-3"
+                style={{ animationDelay: '320ms' }}
+              >
                 <Link
                   to={heroLink}
                   state={{ item: hero }}
@@ -151,7 +169,12 @@ function Hero() {
               </div>
 
               {count > 1 && (
-                <div className="mt-8 flex items-center gap-1.5" role="tablist" aria-label="Featured titles">
+                <div
+                  className="mt-8 flex animate-fade-up items-center gap-1.5"
+                  role="tablist"
+                  aria-label="Featured titles"
+                  style={{ animationDelay: '380ms' }}
+                >
                   {featured.map((item, i) => (
                     <button
                       key={item.normalizedTitle}
@@ -161,13 +184,23 @@ function Hero() {
                       aria-label={`Show ${item.title}`}
                       onClick={() => setIdx(i)}
                       className={cx(
-                        'h-1.5 rounded-full transition-all',
-                        i === idx
-                          ? 'w-9 bg-gradient-to-r from-iris-400 to-coral-400'
-                          : 'w-4 bg-white/20 hover:bg-white/40',
+                        'relative h-1.5 overflow-hidden rounded-full transition-all duration-300 ease-settle',
+                        i === idx ? 'w-10 bg-white/15' : 'w-4 bg-white/20 hover:bg-white/40',
                       )}
-                    />
+                    >
+                      {i === idx && !paused && (
+                        <span
+                          key={idx}
+                          className="absolute inset-y-0 left-0 animate-dot-progress rounded-full bg-white"
+                        />
+                      )}
+                    </button>
                   ))}
+                  <span className="ml-2 font-display text-xs font-semibold tabular-nums text-mist-500">
+                    {String(idx + 1).padStart(2, '0')}
+                    <span className="mx-1 text-mist-500/50">/</span>
+                    {String(count).padStart(2, '0')}
+                  </span>
                 </div>
               )}
             </div>
@@ -179,23 +212,31 @@ function Hero() {
                 const t = primaryProvider(hero)
                 if (t) saveAnimeMeta(t.provider, t.result.id, hero)
               }}
-              className="group hidden md:block"
+              className="group relative hidden md:block"
               aria-label={`Open ${hero.title}`}
             >
-              <div className="aspect-[2/3] w-52 overflow-hidden rounded-3xl shadow-2xl shadow-ink-950/80 ring-1 ring-white/15 transition duration-300 group-hover:-translate-y-1 lg:w-60">
+              <div
+                aria-hidden
+                className="absolute -inset-8 rounded-[2.5rem] bg-gradient-to-br from-white/15 via-transparent to-transparent blur-3xl transition duration-500 group-hover:opacity-100"
+              />
+              <span
+                aria-hidden
+                className="pointer-events-none absolute -inset-3 rounded-[2rem] border border-white/10 transition duration-300 ease-settle group-hover:-translate-y-1.5 group-hover:border-white/25"
+              />
+              <div className="relative aspect-[2/3] w-52 animate-hero-in overflow-hidden rounded-3xl shadow-2xl shadow-black ring-1 ring-white/20 transition duration-300 ease-settle group-hover:-translate-y-1.5 group-hover:ring-white/40 lg:w-60" style={{ animationDelay: '120ms' }}>
                 <Poster
                   src={hero.image}
                   alt={hero.title}
                   title={hero.title}
-                  className="transition duration-500 group-hover:scale-105"
+                  className="transition-transform duration-500 ease-settle group-hover:scale-105"
                 />
               </div>
             </Link>
           </div>
         ) : (
           <div className="max-w-2xl">
-            <p className="flex items-center gap-2 text-sm font-medium text-coral-300">
-              <Flame className="h-4 w-4" />
+            <p className="flex items-center gap-2.5 text-[11px] font-semibold uppercase tracking-[0.24em] text-mist-300">
+              <Flame className="h-3.5 w-3.5" />
               Every source, one place
             </p>
             <h1 className="mt-3 font-display text-4xl font-extrabold leading-[1.02] tracking-tight text-white sm:text-5xl lg:text-6xl">
@@ -213,14 +254,14 @@ function Hero() {
         )}
       </div>
 
-      {!trending.loading && trending.error && (
+      {!loading && error && (
         <p className="relative mx-auto max-w-[1440px] px-4 pb-6 text-xs text-mist-500 md:px-8">
-          Trending could not be loaded: {trending.error}
+          Trending could not be loaded: {error}
         </p>
       )}
-      {!trending.loading && !trending.error && trending.items.length === 0 && trending.errors && (
+      {!loading && !error && items.length === 0 && errors && (
         <p className="relative mx-auto max-w-[1440px] px-4 pb-6 text-xs text-mist-500 md:px-8">
-          Sources unavailable: {errorSummary(trending.errors)}
+          Sources unavailable: {errorSummary(errors)}
         </p>
       )}
     </section>
@@ -253,7 +294,7 @@ function ContinueRow() {
               <Link
                 to={`/watch/${encodeURIComponent(entry.provider)}/${encodeURIComponent(entry.animeId)}/${encodeURIComponent(entry.episodeId)}`}
                 state={{ item: historyToItem(entry), episode: historyToEpisode(entry) }}
-                className="group block overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/5 transition hover:ring-white/20"
+                className="group block overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/10 transition hover:ring-white/40"
               >
                 <div className="relative aspect-video">
                   <Poster
@@ -274,7 +315,7 @@ function ContinueRow() {
                   </span>
                   <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
                     <div
-                      className="h-full bg-gradient-to-r from-iris-400 to-coral-400"
+                      className="h-full bg-white"
                       style={{ width: `${pct}%` }}
                     />
                   </div>
@@ -284,7 +325,7 @@ function ContinueRow() {
                 type="button"
                 aria-label={`Remove ${entry.title} from continue watching`}
                 onClick={() => remove(entry)}
-                className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-ink-950/80 text-mist-200 ring-1 ring-white/10 transition hover:bg-coral-500 hover:text-white"
+                className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-ink-950/80 text-mist-200 ring-1 ring-white/10 transition hover:bg-white hover:text-ink-950"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -301,7 +342,7 @@ export function Home() {
 
   return (
     <>
-      <Hero />
+      <Hero state={trending} />
       <div className="mx-auto w-full max-w-[1440px] space-y-12 px-4 pb-16 pt-8 md:px-8">
         <ContinueRow />
         <CatalogRow title="Trending now" state={trending} id="trending" />

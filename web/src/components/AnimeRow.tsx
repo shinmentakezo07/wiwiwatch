@@ -16,8 +16,8 @@ export function RowHeading({
   return (
     <div className="mb-4 flex items-end justify-between gap-4">
       <div className="flex items-center gap-3">
-        <span className="h-5 w-1 rounded-full bg-gradient-to-b from-iris-400 to-coral-500" />
-        <h2 className="font-display text-xl font-bold tracking-tight text-white sm:text-2xl">
+        <span className="h-5 w-1 rounded-full bg-white" />
+        <h2 className="font-display text-xl font-bold uppercase tracking-[0.08em] text-white sm:text-2xl">
           {title}
         </h2>
       </div>
@@ -101,10 +101,11 @@ export function CatalogRow({
             ref={scroller}
             className="no-scrollbar -mx-4 flex snap-x gap-4 overflow-x-auto scroll-px-4 px-4 pb-2 md:-mx-8 md:scroll-px-8 md:px-8"
           >
-            {items.map((item) => (
+            {items.map((item, i) => (
               <div
                 key={item.normalizedTitle || item.title}
-                className="w-[150px] shrink-0 snap-start sm:w-[170px] md:w-[185px]"
+                className="w-[150px] shrink-0 animate-fade-up snap-start sm:w-[170px] md:w-[185px]"
+                style={{ animationDelay: `${Math.min(i, 9) * 45}ms` }}
               >
                 <AnimeCard item={item} />
               </div>

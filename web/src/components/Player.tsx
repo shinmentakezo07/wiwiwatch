@@ -273,7 +273,7 @@ export function Player({
       )}
 
       {(phase === 'resolving' || phase === 'loading') && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/70 backdrop-blur-sm">
+        <div className="absolute inset-0 flex animate-fade-in flex-col items-center justify-center gap-3 bg-ink-950/70 backdrop-blur-sm">
           <Loader2 className="h-8 w-8 animate-spin text-iris-300" />
           <p className="px-6 text-center text-sm text-mist-200">
             {phase === 'resolving' ? `Resolving ${server.name}…` : 'Loading stream…'}
@@ -288,9 +288,9 @@ export function Player({
             setPhase('loading')
             videoRef.current?.play().catch(() => setPhase('ready'))
           }}
-          className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/55"
+          className="absolute inset-0 flex animate-fade-in flex-col items-center justify-center gap-3 bg-ink-950/55"
         >
-          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-ink-950 shadow-2xl">
+          <span className="flex h-16 w-16 animate-pop items-center justify-center rounded-full bg-white text-ink-950 shadow-2xl transition duration-200 ease-settle hover:scale-105 active:scale-95">
             <Play className="h-7 w-7 translate-x-0.5 fill-current" />
           </span>
           <span className="text-sm font-medium text-white">Press to play</span>
@@ -298,12 +298,12 @@ export function Player({
       )}
 
       {phaseLabel && (
-        <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-full bg-ink-950/70 px-3 py-1 text-xs font-medium text-mist-200 backdrop-blur">
+        <div className="pointer-events-none absolute left-3 top-3 flex animate-fade-in items-center gap-2 rounded-full bg-ink-950/70 px-3 py-1 text-xs font-medium text-mist-200 backdrop-blur">
           <span
             className={cx(
               'h-1.5 w-1.5 rounded-full',
               phase === 'buffering'
-                ? 'animate-pulse bg-amber-400'
+                ? 'animate-pulse bg-mist-300'
                 : phase === 'playing'
                   ? 'bg-mint-400'
                   : 'bg-mist-400',
@@ -314,7 +314,7 @@ export function Player({
       )}
 
       {notice && (
-        <div className="pointer-events-none absolute bottom-16 left-3 max-w-[80%] truncate rounded-full bg-ink-950/85 px-3 py-1 text-xs text-amber-300">
+        <div className="pointer-events-none absolute bottom-16 left-3 max-w-[80%] animate-fade-in truncate rounded-full bg-ink-950/85 px-3 py-1 text-xs text-mist-200">
           {notice}
         </div>
       )}

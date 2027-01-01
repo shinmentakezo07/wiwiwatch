@@ -18,6 +18,7 @@ import {
   getProgress,
   loadAnimeMeta,
   loadAutoplayNext,
+  loadProgressMap,
   loadWatchSnapshot,
   saveAutoplayNext,
   saveProgress,
@@ -250,29 +251,62 @@ export function Watch() {
     if (autoplayNext && nextEp) goToEpisode(nextEp)
   }
 
-  // Persist enough state to survive a refresh on this watch page.
+  // Persist enough state to survive a refresh on this watch page. The episode
+  // list is refetched on refresh instead of copied into every episode snapshot.
   useEffect(() => {
-    saveWatchSnapshot(snapshotKey, {
-      item,
-      episode,
-      episodes: episodesFor === episodesKey ? episodes : undefined,
-    })
-  }, [snapshotKey, item, episode, episodes, episodesFor, episodesKey])
+    saveWatchSnapshot(snapshotKey, { item, episode })
+  }, [snapshotKey, item, episode])
 
   const watchedIds = useMemo(() => {
     const set = new Set<string>()
     if (episodesFor !== episodesKey) return set
+    const progress = loadProgressMap(provider)
     for (const ep of episodes) {
-      const p = getProgress(provider, ep.id)
+      const p = progress.get(ep.id)
       if (p && p.time > 5 && (p.duration === 0 || p.time < p.duration - 5)) set.add(ep.id)
     }
     return set
   }, [episodes, episodesFor, episodesKey, provider, episodeId])
 
+  // Only render a window of the episode list around the current episode;
+  // long-running shows have 1000+ episodes and don't belong in the DOM at once.
+  const WINDOW = 60
+  // Window offset is pinned to the episode it was chosen for, so navigating
+  // to another episode re-centers the list around it.
+  const [win, setWin] = useState<{ ep: string; start: number } | null>(null)
+  const totalEpisodes = orderedEpisodes.length
+  const maxStart = Math.max(0, totalEpisodes - WINDOW)
+  const centeredStart =
+    currentIndex < 0 ? 0 : Math.max(0, Math.min(currentIndex - Math.floor(WINDOW / 2), maxStart))
+  const winStart = Math.max(
+    0,
+    Math.min(win && win.ep === episodeId ? win.start : centeredStart, maxStart),
+  )
+  const winEpisodes = orderedEpisodes.slice(winStart, winStart + WINDOW)
+  const listRef = useRef<HTMLDivElement>(null)
+  const activeEpRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    const c = listRef.current
+    const a = activeEpRef.current
+    if (!c || !a) return
+    c.scrollTop = a.offsetTop - c.clientHeight / 2 + a.clientHeight / 2
+  }, [episodeId, winStart, totalEpisodes])
+
   const meta = providerMeta(provider)
 
   return (
-    <div className="mx-auto w-full max-w-[1440px] px-4 pb-16 pt-6 md:px-8">
+    <div className="relative mx-auto w-full max-w-[1440px] px-4 pb-16 pt-6 md:px-8">
+      {item?.image && (
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[560px] overflow-hidden">
+          <img
+            src={item.image}
+            alt=""
+            className="h-full w-full scale-110 object-cover opacity-[0.13] grayscale blur-3xl"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-transparent via-ink-950/40 to-ink-950" />
+        </div>
+      )}
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <Link
           to={detailLink}
@@ -296,12 +330,12 @@ export function Watch() {
         </span>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0">
           <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl shadow-ink-950/60 ring-1 ring-white/10">
             {failure ? (
-              <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
-                <AlertTriangle className="h-8 w-8 text-amber-400" />
+              <div className="flex h-full w-full animate-fade-in flex-col items-center justify-center gap-3 px-6 text-center">
+                <AlertTriangle className="h-8 w-8 text-mist-200" />
                 <p className="max-w-md text-sm text-mist-200">
                   Playback failed on every server tried — {failure}
                 </p>
@@ -341,7 +375,7 @@ export function Watch() {
             )}
           </div>
 
-          <div className="mt-4 flex flex-wrap items-start justify-between gap-4">
+          <div className="mt-4 flex animate-fade-up flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
                 {episode.title || (episode.number ? `Episode ${episode.number}` : 'Now playing')}
@@ -378,20 +412,20 @@ export function Watch() {
                 className={cx(
                   'inline-flex h-8 items-center gap-2 rounded-full px-3.5 text-xs font-medium ring-1 transition',
                   autoplayNext
-                    ? 'bg-iris-500/20 text-iris-200 ring-iris-400/40'
+                    ? 'bg-white/20 text-white ring-white/40'
                     : 'bg-white/[0.06] text-mist-300 ring-white/10 hover:bg-white/10',
                 )}
               >
                 <span
                   className={cx(
                     'relative h-3.5 w-6 rounded-full transition',
-                    autoplayNext ? 'bg-iris-400' : 'bg-ink-600',
+                    autoplayNext ? 'bg-white' : 'bg-ink-600',
                   )}
                 >
                   <span
                     className={cx(
-                      'absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all',
-                      autoplayNext ? 'left-3' : 'left-0.5',
+                      'absolute top-0.5 h-2.5 w-2.5 rounded-full transition-all',
+                      autoplayNext ? 'left-3 bg-ink-950' : 'left-0.5 bg-white',
                     )}
                   />
                 </span>
@@ -402,8 +436,8 @@ export function Watch() {
 
           <div className="mt-4 rounded-2xl bg-white/[0.03] p-4 ring-1 ring-white/5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="flex items-center gap-2 font-display text-sm font-bold text-white">
-                <ServerIcon className="h-4 w-4 text-iris-300" />
+              <h2 className="flex items-center gap-2 font-display text-sm font-bold uppercase tracking-[0.14em] text-white">
+                <ServerIcon className="h-4 w-4 text-mist-300" />
                 Servers
               </h2>
               {serverReady && (
@@ -424,9 +458,9 @@ export function Watch() {
                         type="button"
                         onClick={() => selectServer(idx)}
                         className={cx(
-                          'max-w-full truncate rounded-full px-3.5 py-1.5 text-xs font-medium transition',
+                          'max-w-full truncate rounded-full px-3.5 py-1.5 text-xs font-medium transition duration-200 ease-settle active:scale-95',
                           idx === activeIdx && !failure
-                            ? 'bg-gradient-to-r from-iris-500 to-coral-500 text-white shadow-md shadow-iris-500/20'
+                            ? 'bg-white text-ink-950 shadow-md shadow-white/10'
                             : 'bg-white/[0.06] text-mist-200 ring-1 ring-white/10 hover:bg-white/10 hover:text-white',
                         )}
                       >
@@ -453,8 +487,8 @@ export function Watch() {
 
         <aside className="rounded-2xl bg-white/[0.03] p-4 ring-1 ring-white/5 lg:sticky lg:top-20 lg:self-start">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="flex items-center gap-2 font-display text-sm font-bold text-white">
-              <ListVideo className="h-4 w-4 text-iris-300" />
+            <h2 className="flex items-center gap-2 font-display text-sm font-bold uppercase tracking-[0.14em] text-white">
+              <ListVideo className="h-4 w-4 text-mist-300" />
               Episodes
             </h2>
             <span className="text-xs text-mist-400">
@@ -474,24 +508,34 @@ export function Watch() {
           ) : episodesLoading && orderedEpisodes.length === 0 ? (
             <div className="mt-3 space-y-1.5">
               {Array.from({ length: 8 }).map((_, i) => (
-                <div key={i} className="h-9 animate-pulse rounded-xl bg-white/5" />
+                <div key={i} className="skeleton h-9 rounded-xl" />
               ))}
             </div>
           ) : orderedEpisodes.length === 0 ? (
             <p className="mt-3 text-xs text-mist-500">No episode list available.</p>
           ) : (
-            <div className="mt-3 max-h-[62vh] space-y-1 overflow-y-auto pr-1">
-              {orderedEpisodes.map((ep) => {
+            <div ref={listRef} className="thin-scrollbar relative mt-3 max-h-[62vh] space-y-1 overflow-y-auto pr-1">
+              {winStart > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setWin({ ep: episodeId, start: Math.max(0, winStart - WINDOW) })}
+                  className="mb-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition hover:bg-white/10 hover:text-white"
+                >
+                  Show earlier episodes (1–{winStart})
+                </button>
+              )}
+              {winEpisodes.map((ep) => {
                 const active = ep.id === episodeId
                 return (
                   <button
                     key={ep.id}
+                    ref={active ? activeEpRef : undefined}
                     type="button"
                     onClick={() => goToEpisode(ep)}
                     className={cx(
-                      'flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm transition',
+                      'flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm transition duration-200 ease-settle active:scale-[0.99]',
                       active
-                        ? 'bg-gradient-to-r from-iris-500/25 to-coral-500/10 text-white ring-1 ring-iris-400/40'
+                        ? 'bg-white/15 text-white ring-1 ring-white/30'
                         : 'text-mist-300 hover:bg-white/[0.06] hover:text-white',
                     )}
                   >
@@ -508,6 +552,15 @@ export function Watch() {
                   </button>
                 )
               })}
+              {winStart + WINDOW < totalEpisodes && (
+                <button
+                  type="button"
+                  onClick={() => setWin({ ep: episodeId, start: winStart + WINDOW })}
+                  className="mt-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition hover:bg-white/10 hover:text-white"
+                >
+                  Show later episodes ({winStart + WINDOW + 1}–{totalEpisodes})
+                </button>
+              )}
             </div>
           )}
         </aside>

@@ -68,6 +68,24 @@ export function getProgress(
   )
 }
 
+// loadProgressMap reads every stored episode position for one provider in a
+// single pass so pages with 1000+ episodes don't parse storage per episode.
+export function loadProgressMap(provider: string): Map<string, { time: number; duration: number }> {
+  const prefix = `${PROGRESS_PREFIX}${provider}:`
+  const map = new Map<string, { time: number; duration: number }>()
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(prefix)) continue
+      const value = read<{ time: number; duration: number } | null>(localStorage, key, null)
+      if (value) map.set(key.slice(prefix.length), value)
+    }
+  } catch {
+    // Storage blocked — nothing to show.
+  }
+  return map
+}
+
 export function saveProgress(
   provider: string,
   episodeId: string,

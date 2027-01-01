@@ -6,11 +6,10 @@ type Variant = 'primary' | 'secondary' | 'ghost' | 'outline'
 type Size = 'sm' | 'md' | 'lg' | 'icon'
 
 const base =
-  'inline-flex select-none items-center justify-center gap-2 rounded-full font-medium transition-colors disabled:pointer-events-none disabled:opacity-50'
+  'inline-flex select-none items-center justify-center gap-2 rounded-full font-medium transition duration-200 ease-settle active:scale-[0.97] active:duration-100 disabled:pointer-events-none disabled:opacity-50'
 
 const variants: Record<Variant, string> = {
-  primary:
-    'bg-gradient-to-r from-iris-500 to-coral-500 text-white shadow-lg shadow-iris-500/25 hover:from-iris-400 hover:to-coral-400',
+  primary: 'bg-white text-ink-950 shadow-lg shadow-white/10 hover:bg-mist-200',
   secondary: 'bg-white/10 text-mist-100 ring-1 ring-white/10 hover:bg-white/15',
   ghost: 'text-mist-300 hover:bg-white/10 hover:text-white',
   outline: 'text-mist-200 ring-1 ring-white/15 hover:bg-white/10 hover:ring-white/30',
@@ -72,7 +71,7 @@ export function Badge({ children, className }: { children: ReactNode; className?
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cx('animate-pulse rounded-2xl bg-white/5', className)} />
+  return <div className={cx('skeleton rounded-2xl', className)} />
 }
 
 export function Spinner({ className }: { className?: string }) {

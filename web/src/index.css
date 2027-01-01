@@ -4,34 +4,45 @@
   --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
   --font-display: "Bricolage Grotesque", "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
 
-  --color-ink-950: #06070f;
-  --color-ink-900: #0a0c18;
-  --color-ink-800: #10132a;
-  --color-ink-700: #1a1e3f;
-  --color-ink-600: #272c57;
+  /* Pure void black and white monochrome palette. */
+  --color-ink-950: #000000;
+  --color-ink-900: #050505;
+  --color-ink-800: #0c0c0c;
+  --color-ink-700: #161616;
+  --color-ink-600: #242424;
 
-  --color-mist-500: #6f7599;
-  --color-mist-400: #8f95ba;
-  --color-mist-300: #b7bcd8;
-  --color-mist-200: #d7daec;
-  --color-mist-100: #eef0f9;
+  --color-mist-500: #6b6b6b;
+  --color-mist-400: #999999;
+  --color-mist-300: #c4c4c4;
+  --color-mist-200: #e6e6e6;
+  --color-mist-100: #f7f7f7;
 
-  --color-iris-300: #b9afff;
-  --color-iris-400: #9b8cff;
-  --color-iris-500: #7c6cff;
-  --color-iris-600: #6352e8;
+  --color-iris-200: #f2f2f2;
+  --color-iris-300: #d9d9d9;
+  --color-iris-400: #f0f0f0;
+  --color-iris-500: #ffffff;
+  --color-iris-600: #cfcfcf;
 
-  --color-coral-300: #ffa3bd;
-  --color-coral-400: #ff7ba0;
-  --color-coral-500: #ff5c8a;
-  --color-coral-600: #e83d70;
+  --color-coral-300: #d4d4d4;
+  --color-coral-400: #bdbdbd;
+  --color-coral-500: #a3a3a3;
+  --color-coral-600: #8a8a8a;
 
-  --color-mint-300: #8ff0dc;
-  --color-mint-400: #5ce1c6;
-  --color-mint-500: #2ec4a8;
+  --color-mint-300: #d4d4d4;
+  --color-mint-400: #c2c2c2;
+  --color-mint-500: #a8a8a8;
 
-  --animate-fade-up: fade-up 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
-  --animate-fade-in: fade-in 0.4s ease-out both;
+  /* Motion: one confident settle curve, one local replacement curve. */
+  --ease-settle: cubic-bezier(0.22, 0.8, 0.2, 1);
+  --ease-local: cubic-bezier(0.4, 0, 0.2, 1);
+
+  --animate-fade-up: fade-up 0.55s var(--ease-settle) backwards;
+  --animate-fade-in: fade-in 0.4s ease-out backwards;
+  --animate-hero-in: hero-in 0.7s var(--ease-settle) backwards;
+  --animate-kenburns: kenburns 22s ease-out both;
+  --animate-dot-progress: dot-progress 9s linear both;
+  --animate-pop: pop 0.28s var(--ease-settle) backwards;
+  --animate-shimmer: shimmer 1.7s linear infinite;
 
   @keyframes fade-up {
     from {
@@ -52,6 +63,55 @@
       opacity: 1;
     }
   }
+
+  @keyframes hero-in {
+    from {
+      opacity: 0;
+      transform: translateY(18px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes kenburns {
+    from {
+      transform: scale(1.06);
+    }
+    to {
+      transform: scale(1.16);
+    }
+  }
+
+  @keyframes dot-progress {
+    from {
+      width: 0%;
+    }
+    to {
+      width: 100%;
+    }
+  }
+
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.8);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
+  }
 }
 
 @layer base {
@@ -68,14 +128,26 @@
     min-height: 100dvh;
   }
 
+  /* Faint fixed film grain over the pure black void. */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: 0.035;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    mix-blend-mode: overlay;
+  }
+
   :focus-visible {
     outline: 2px solid var(--color-iris-400);
     outline-offset: 2px;
   }
 
   ::selection {
-    background: color-mix(in srgb, var(--color-iris-500) 50%, transparent);
-    color: #fff;
+    background: #ffffff;
+    color: #000000;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -95,6 +167,23 @@
   &::-webkit-scrollbar {
     display: none;
   }
+}
+
+@utility thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ink-600) transparent;
+}
+
+@utility skeleton {
+  background-image: linear-gradient(
+    100deg,
+    rgba(255, 255, 255, 0.04) 20%,
+    rgba(255, 255, 255, 0.09) 40%,
+    rgba(255, 255, 255, 0.04) 60%
+  );
+  background-size: 200% 100%;
+  background-color: rgba(255, 255, 255, 0.03);
+  animation: shimmer 1.7s linear infinite;
 }
 
 @utility grain {

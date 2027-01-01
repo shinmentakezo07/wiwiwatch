@@ -9,6 +9,27 @@ import { cx, errorSummary, providerMeta } from '../lib/utils'
 
 const PER_PAGE = 24
 const SUGGESTIONS = ['one piece', 'jujutsu kaisen', 'attack on titan', 'naruto', 'bleach', 'solo leveling']
+const RECENTS_KEY = 'kaze.recentSearches.v1'
+
+function loadRecents(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENTS_KEY)
+    const list = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string').slice(0, 6) : []
+  } catch {
+    return []
+  }
+}
+
+function rememberSearch(q: string): string[] {
+  const next = [q, ...loadRecents().filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 6)
+  try {
+    localStorage.setItem(RECENTS_KEY, JSON.stringify(next))
+  } catch {
+    // Recents are a convenience only.
+  }
+  return next
+}
 
 export function SearchPage() {
   const [params, setParams] = useSearchParams()
@@ -24,6 +45,7 @@ export function SearchPage() {
   const [errors, setErrors] = useState<Record<string, string> | undefined>()
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
+  const [recents, setRecents] = useState<string[]>(() => loadRecents())
   const seen = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -36,6 +58,11 @@ export function SearchPage() {
       })
     return () => ctrl.abort()
   }, [])
+
+  useEffect(() => {
+    if (q.length < 2) return
+    setRecents(rememberSearch(q))
+  }, [q])
 
   useEffect(() => {
     if (!q) {
@@ -154,7 +181,7 @@ export function SearchPage() {
           className={cx(
             'shrink-0 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition',
             provider === 'all'
-              ? 'bg-white/10 text-white ring-white/20'
+              ? 'bg-white text-ink-950 ring-white'
               : 'text-mist-300 ring-white/10 hover:bg-white/[0.06] hover:text-white',
           )}
         >
@@ -168,7 +195,7 @@ export function SearchPage() {
             className={cx(
               'inline-flex shrink-0 items-center gap-2 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition',
               provider === p.name
-                ? 'bg-white/10 text-white ring-white/20'
+                ? 'bg-white text-ink-950 ring-white'
                 : 'text-mist-300 ring-white/10 hover:bg-white/[0.06] hover:text-white',
             )}
           >
@@ -194,12 +221,29 @@ export function SearchPage() {
                   key={s}
                   type="button"
                   onClick={() => setQuery(s)}
-                  className="rounded-full bg-white/[0.06] px-4 py-1.5 text-sm text-mist-200 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white"
+                  className="rounded-full bg-white/[0.06] px-4 py-1.5 text-sm text-mist-200 ring-1 ring-white/10 transition duration-200 ease-settle hover:bg-white/10 hover:text-white active:scale-[0.97]"
                 >
                   {s}
                 </button>
               ))}
             </div>
+            {recents.length > 0 && (
+              <div className="mt-7">
+                <p className="text-xs font-medium text-mist-500">Recent searches</p>
+                <div className="mt-2 flex flex-wrap justify-center gap-2">
+                  {recents.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setQuery(s)}
+                      className="rounded-full bg-iris-500/10 px-4 py-1.5 text-sm text-iris-200 ring-1 ring-iris-400/25 transition duration-200 ease-settle hover:bg-iris-500/20 hover:text-white active:scale-[0.97]"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         ) : error ? (
           <ErrorNote message={`Search failed: ${error}`} onRetry={() => setNonce((n) => n + 1)} />
@@ -232,8 +276,14 @@ export function SearchPage() {
         ) : (
           <>
             <div className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {items.map((item) => (
-                <AnimeCard key={item.normalizedTitle || item.title} item={item} />
+              {items.map((item, i) => (
+                <div
+                  key={item.normalizedTitle || item.title}
+                  className="animate-fade-up"
+                  style={{ animationDelay: `${Math.min(i, 11) * 35}ms` }}
+                >
+                  <AnimeCard item={item} />
+                </div>
               ))}
             </div>
 
