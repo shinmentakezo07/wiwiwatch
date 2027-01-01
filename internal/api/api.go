@@ -15,13 +15,16 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/hls"
+	"aniwatchproxy/internal/httpx"
 	"aniwatchproxy/internal/miruro"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/reanime"
@@ -51,64 +54,151 @@ type server struct {
 	providers  map[string]provider.Provider
 	hlsAllowed []string // empty = allow any host (HLS_ALLOWED_HOSTS unset)
 
-	searchMu    sync.Mutex
-	searchCache map[string]searchCacheEntry
+	searchCache  *cache.Cache[provider.SearchPage]
+	episodeCache *cache.Cache[[]provider.Episode]
+
+	searchOnce  sync.Once
+	episodeOnce sync.Once
+
+	// searchFlight/episodeFlight collapse concurrent identical cache-miss
+	// calls into one upstream request; see cachedSearch/cachedEpisodes.
+	searchFlight  cache.Group[provider.SearchPage]
+	episodeFlight cache.Group[[]provider.Episode]
+
+	// hlsLimiter throttles handleHLS per client IP. Lazily initialized via
+	// hlsLimiterOnce so zero-value test servers still limit.
+	hlsLimiter     *httpx.Limiter
+	hlsLimiterOnce sync.Once
 }
 
-const searchCacheTTL = 10 * time.Minute
+const (
+	searchCacheTTL  = 10 * time.Minute
+	episodeCacheTTL = 10 * time.Minute
 
-type searchCacheEntry struct {
-	page    provider.SearchPage
-	expires time.Time
-}
+	// defaultMaxSegmentBytes bounds a single HLS segment response; override
+	// with HLS_MAX_SEGMENT_BYTES. Generous for one segment/init chunk.
+	defaultMaxSegmentBytes int64 = 64 << 20
+
+	// defaultHLSClientRPS throttles handleHLS per client IP; override with
+	// HLS_CLIENT_RPS.
+	defaultHLSClientRPS = 20
+)
 
 func searchCacheKey(name, q string, opts url.Values) string {
 	return name + "|" + titlematch.Norm(q) + "|" + opts.Get("page") + "|" + opts.Get("per_page") + "|" + opts.Get("cursor")
 }
 
-func (s *server) getCachedSearch(key string) (provider.SearchPage, bool) {
-	s.searchMu.Lock()
-	defer s.searchMu.Unlock()
-	e, ok := s.searchCache[key]
-	if !ok || time.Now().After(e.expires) {
-		return provider.SearchPage{}, false
+// maxSegmentBytes returns the configured HLS segment size cap.
+func maxSegmentBytes() int64 {
+	if v := os.Getenv("HLS_MAX_SEGMENT_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
 	}
-	return e.page, true
+	return defaultMaxSegmentBytes
 }
 
-func (s *server) putCachedSearch(key string, page provider.SearchPage) {
-	s.searchMu.Lock()
-	defer s.searchMu.Unlock()
-	if s.searchCache == nil {
-		s.searchCache = map[string]searchCacheEntry{}
-	}
-	if len(s.searchCache) >= 500 {
-		now := time.Now()
-		for k, v := range s.searchCache {
-			if now.After(v.expires) {
-				delete(s.searchCache, k)
-			}
-		}
-		if len(s.searchCache) >= 500 {
-			s.searchCache = map[string]searchCacheEntry{}
+// hlsClientRPS returns the configured per-client HLS request rate.
+func hlsClientRPS() float64 {
+	if v := os.Getenv("HLS_CLIENT_RPS"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			return f
 		}
 	}
-	s.searchCache[key] = searchCacheEntry{page: page, expires: time.Now().Add(searchCacheTTL)}
+	return defaultHLSClientRPS
+}
+
+// clientLimiter lazily initializes the per-client HLS limiter so zero-value
+// test servers still limit.
+func (s *server) clientLimiter() *httpx.Limiter {
+	s.hlsLimiterOnce.Do(func() {
+		if s.hlsLimiter == nil {
+			s.hlsLimiter = httpx.NewLimiter(hlsClientRPS(), 0)
+		}
+	})
+	return s.hlsLimiter
+}
+
+// clientIP returns the requester's address with any port stripped, for
+// per-client rate limiting. Falls back to the raw RemoteAddr if it has no
+// port (e.g. already just a host, or a malformed address).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// searchPages lazily initializes the search/catalog cache so zero-value test
+// servers still cache.
+func (s *server) searchPages() *cache.Cache[provider.SearchPage] {
+	s.searchOnce.Do(func() {
+		if s.searchCache == nil {
+			s.searchCache = cache.New[provider.SearchPage](500, searchCacheTTL)
+		}
+	})
+	return s.searchCache
+}
+
+// episodeLists lazily initializes the episode cache so zero-value test servers
+// still cache.
+func (s *server) episodeLists() *cache.Cache[[]provider.Episode] {
+	s.episodeOnce.Do(func() {
+		if s.episodeCache == nil {
+			s.episodeCache = cache.New[[]provider.Episode](500, episodeCacheTTL)
+		}
+	})
+	return s.episodeCache
 }
 
 // cachedSearch wraps a provider's Search with a 10-minute in-memory cache.
-// Only successful pages are cached.
+// Only successful pages are cached. Concurrent identical misses (same name,
+// q, opts) are coalesced via searchFlight into a single upstream call.
 func (s *server) cachedSearch(ctx context.Context, name string, p provider.Provider, q string, opts url.Values) (provider.SearchPage, error) {
 	key := searchCacheKey(name, q, opts)
-	if page, ok := s.getCachedSearch(key); ok {
+	if page, ok := s.searchPages().Get(key); ok {
 		return page, nil
 	}
-	page, err := p.Search(ctx, q, opts)
-	if err != nil {
-		return provider.SearchPage{}, err
+	return s.searchFlight.Do(key, func() (provider.SearchPage, error) {
+		page, err := p.Search(ctx, q, opts)
+		if err != nil {
+			return provider.SearchPage{}, err
+		}
+		s.searchPages().Put(key, page)
+		return page, nil
+	})
+}
+
+// cachedEpisodes wraps a provider's Episodes with a 10-minute in-memory
+// cache. Only successful, non-empty lists are cached. Concurrent identical
+// misses are coalesced via episodeFlight into a single upstream call; each
+// caller still gets its own copy of the slice so none can mutate another's.
+func (s *server) cachedEpisodes(ctx context.Context, name string, p provider.Provider, id string, opts url.Values) ([]provider.Episode, error) {
+	key := name + "|" + id + "|" + opts.Encode()
+	if eps, ok := s.episodeLists().Get(key); ok {
+		out := make([]provider.Episode, len(eps))
+		copy(out, eps)
+		return out, nil
 	}
-	s.putCachedSearch(key, page)
-	return page, nil
+	eps, err := s.episodeFlight.Do(key, func() ([]provider.Episode, error) {
+		eps, err := p.Episodes(ctx, id, opts)
+		if err != nil {
+			return nil, err
+		}
+		if len(eps) > 0 {
+			cp := make([]provider.Episode, len(eps))
+			copy(cp, eps)
+			s.episodeLists().Put(key, cp)
+		}
+		return eps, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Episode, len(eps))
+	copy(out, eps)
+	return out, nil
 }
 
 func parseAllowedHosts() []string {
@@ -146,8 +236,9 @@ func New() http.Handler {
 			"miruro":   miruro.NewProvider(),
 			"reanime":  reanime.NewProvider(),
 		},
-		hlsAllowed:  parseAllowedHosts(),
-		searchCache: map[string]searchCacheEntry{},
+		hlsAllowed:   parseAllowedHosts(),
+		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
+		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", handleIndex)
@@ -428,15 +519,20 @@ func buildUnified(q string, names []string, pages map[string]provider.SearchPage
 
 func (s *server) cachedCatalog(ctx context.Context, name string, p provider.Provider, section string, opts url.Values) (provider.SearchPage, error) {
 	key := "catalog|" + name + "|" + strings.ToLower(section) + "|" + opts.Get("page") + "|" + opts.Get("per_page")
-	if page, ok := s.getCachedSearch(key); ok {
+	if page, ok := s.searchPages().Get(key); ok {
 		return page, nil
 	}
-	page, err := p.Catalog(ctx, section, opts)
-	if err != nil {
-		return provider.SearchPage{}, err
-	}
-	s.putCachedSearch(key, page)
-	return page, nil
+	// Shares searchFlight with cachedSearch: their keys never collide (this
+	// one is always "catalog|"-prefixed), and coalescing a stampede here is
+	// the same fix for the same cache.
+	return s.searchFlight.Do(key, func() (provider.SearchPage, error) {
+		page, err := p.Catalog(ctx, section, opts)
+		if err != nil {
+			return provider.SearchPage{}, err
+		}
+		s.searchPages().Put(key, page)
+		return page, nil
+	})
 }
 
 // handleUnifiedSearch queries every provider in parallel and groups results
@@ -544,7 +640,7 @@ func (s *server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "animeId must be numeric")
 		return
 	}
-	episodes, err := p.Episodes(r.Context(), id, r.URL.Query())
+	episodes, err := s.cachedEpisodes(r.Context(), name, p, id, r.URL.Query())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -603,6 +699,12 @@ func queryHeader(r *http.Request, keys ...string) string {
 }
 
 func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
+	// Per-client throttle before any work; tune with HLS_CLIENT_RPS. Wait
+	// only returns an error if r's context is done (client gone), so there's
+	// nothing useful left to write.
+	if err := s.clientLimiter().Wait(r.Context(), clientIP(r)); err != nil {
+		return
+	}
 	rawURL := r.URL.Query().Get("url")
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -615,6 +717,21 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	}
 	// Open proxy by default; set HLS_ALLOWED_HOSTS (comma-separated suffixes)
 	// to restrict it before public exposure.
+	//
+	// q carries provider-mandated query params (miruro "bee"'s skip token).
+	// They are appended to every fetch because relative URIs inside a playlist
+	// resolve without the master URL's query string.
+	extraQuery := hls.ParseQueryParams(r.URL.Query().Get("q"))
+	if len(extraQuery) > 0 {
+		merged := u.Query()
+		for k, vs := range extraQuery {
+			if _, exists := merged[k]; !exists {
+				merged[k] = vs
+			}
+		}
+		u.RawQuery = merged.Encode()
+		rawURL = u.String()
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -627,6 +744,7 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	hdrs := hls.Headers{
 		Referer: queryHeader(r, "ref", "referer"),
 		Origin:  queryHeader(r, "org", "origin"),
+		Query:   extraQuery,
 	}
 	if hdrs.Referer != "" && !strings.HasSuffix(hdrs.Referer, "/") {
 		hdrs.Referer += "/"
@@ -669,11 +787,24 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Segment-size cap (HLS_MAX_SEGMENT_BYTES) before any public exposure:
+	// reject upfront when the upstream declares a size over the cap, and
+	// backstop with LimitReader for chunked/unknown-length responses or a
+	// lying Content-Length.
+	segCap := maxSegmentBytes()
+	if resp.ContentLength > segCap {
+		writeErr(w, http.StatusBadGateway, "segment exceeds size cap")
+		return
+	}
 	for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "Cache-Control"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if n, err := io.Copy(w, io.LimitReader(resp.Body, segCap)); err != nil {
+		log.Printf("hls: segment copy from %s: %v", u.Host, err)
+	} else if n == segCap {
+		log.Printf("hls: segment from %s hit the %d-byte cap, response truncated", u.Host, segCap)
+	}
 }

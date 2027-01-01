@@ -31,6 +31,7 @@ import (
 
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/httpx"
 	"aniwatchproxy/internal/provider"
 )
@@ -39,6 +40,12 @@ const (
 	DefaultBase = "https://miruro.to"
 	catalogKey  = "miruro/catalog"
 	userAgent   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+
+	// Cloudflare 403s are cheap to detect but expensive to keep retrying, so
+	// after breakerThreshold consecutive 403s the origin is skipped entirely
+	// for breakerCooldown before the next probe.
+	breakerThreshold = 3
+	breakerCooldown  = 5 * time.Minute
 )
 
 type Client struct {
@@ -71,10 +78,21 @@ func NewClient() *Client {
 type Provider struct {
 	C *Client
 
-	mu            sync.RWMutex
-	titles        map[string]string
-	matches       map[string]fallbackMatch
-	fallbackCache map[string]cachedServers
+	mu     sync.RWMutex
+	titles map[string]string
+
+	// hostQuery holds per-host HLS query params mandated by a provider's
+	// play config (miruro "bee": skip token). Populated from play responses
+	// and consumed by Stream when resolving the matching URLs.
+	hostQuery map[string]url.Values
+
+	matches       *cache.Cache[fallbackMatch]
+	fallbackCache *cache.Cache[[]provider.Server]
+
+	// Circuit breaker state for the miruro origin (see get).
+	breakerMu       sync.Mutex
+	consecutive403s int
+	deadUntil       time.Time
 
 	aw fallbackProvider
 	an fallbackProvider
@@ -84,11 +102,35 @@ func NewProvider() *Provider {
 	return &Provider{
 		C:             NewClient(),
 		titles:        map[string]string{},
-		matches:       map[string]fallbackMatch{},
-		fallbackCache: map[string]cachedServers{},
+		hostQuery:     map[string]url.Values{},
+		matches:       cache.New[fallbackMatch](1000, fallbackTTL),
+		fallbackCache: cache.New[[]provider.Server](500, fallbackTTL),
 		aw:            aniwatch.NewProvider(),
 		an:            aniyan.NewProvider(),
 	}
+}
+
+// rememberQuery records the query params a play config mandates for a host.
+func (p *Provider) rememberQuery(host string, params url.Values) {
+	if host == "" || len(params) == 0 {
+		return
+	}
+	cp := url.Values{}
+	for k, vs := range params {
+		cp[k] = append([]string(nil), vs...)
+	}
+	p.mu.Lock()
+	if p.hostQuery == nil {
+		p.hostQuery = map[string]url.Values{}
+	}
+	p.hostQuery[strings.ToLower(host)] = cp
+	p.mu.Unlock()
+}
+
+func (p *Provider) queryForHost(host string) url.Values {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hostQuery[strings.ToLower(host)]
 }
 
 func (p *Provider) Info() provider.Info {
@@ -273,7 +315,37 @@ func rawCover(raw json.RawMessage) string {
 	return ""
 }
 
+// errOriginDead is returned while the circuit breaker considers miruro.to
+// unreachable; it never propagates to callers (each entry point falls back).
+var errOriginDead = errors.New("miruro: origin marked unreachable (circuit breaker)")
+
+// originAlive reports whether the breaker lets a live call through.
+func (p *Provider) originAlive() bool {
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	return time.Now().After(p.deadUntil)
+}
+
+// markResult updates the breaker after a live miruro call: 403s accumulate
+// toward the threshold, anything else (success or non-403 failure) resets it.
+func (p *Provider) markResult(status int) {
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	if status == http.StatusForbidden {
+		p.consecutive403s++
+		if p.consecutive403s >= breakerThreshold {
+			p.deadUntil = time.Now().Add(breakerCooldown)
+		}
+		return
+	}
+	p.consecutive403s = 0
+	p.deadUntil = time.Time{}
+}
+
 func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]byte, error) {
+	if !p.originAlive() {
+		return nil, errOriginDead
+	}
 	u := p.C.Base + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -292,13 +364,16 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]by
 	}
 	resp, err := p.C.HTTP.Do(req)
 	if err != nil {
+		p.markResult(0)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
+		p.markResult(0)
 		return nil, err
 	}
+	p.markResult(resp.StatusCode)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("miruro %s: %s", path, provider.UpstreamError(resp.StatusCode, resp.Header.Get("Content-Type"), body))
 	}
@@ -491,7 +566,19 @@ func (p *Provider) Servers(ctx context.Context, episodeID string, _ url.Values) 
 	}
 	body, err := p.fetchPlay(ctx, id, n)
 	if err == nil {
-		return parsePlay(body)
+		servers, perr := parsePlayConfig(body, func(name string, params url.Values, urls []string) {
+			// Remember params per provider host so Stream can attach them
+			// when the frontend resolves one of these URLs later.
+			for _, s := range urls {
+				if u, uerr := url.Parse(s); uerr == nil && u.Host != "" {
+					p.rememberQuery(u.Hostname(), params)
+				}
+			}
+		})
+		if perr != nil {
+			return nil, perr
+		}
+		return servers, nil
 	}
 	// Miruro unreachable: fall back to other gateway providers matched by title.
 	if cached, ok := p.cachedFallback(episodeID); ok {
@@ -550,6 +637,19 @@ type playResponse struct {
 			} `json:"servers"`
 		} `json:"providers"`
 	} `json:"tracks"`
+	Config map[string]struct {
+		// HLS mirrors miruro's per-provider player config
+		// ("hls": {"query": {"enabled": true, "params": {...}}} from the
+		// play response): when enabled, params must accompany every media
+		// request for that provider's hosts because relative URIs inside
+		// its playlists resolve without the master URL's query string.
+		HLS struct {
+			Query struct {
+				Enabled bool           `json:"enabled"`
+				Raw     map[string]any `json:"params"`
+			} `json:"query"`
+		} `json:"hls"`
+	} `json:"config"`
 }
 
 // embedURL accepts either `"embed": "https://…"` or `"embed": {"url": "…"}`.
@@ -582,12 +682,53 @@ func normalizeTrack(track string) string {
 }
 
 func parsePlay(body []byte) ([]provider.Server, error) {
+	return parsePlayConfig(body, nil)
+}
+
+// parsePlayConfig also records, per provider name, the query params its
+// config mandates for HLS media requests along with that provider's stream
+// URLs. record is called only for providers whose params are enabled and
+// non-empty.
+func parsePlayConfig(body []byte, record func(providerName string, params url.Values, urls []string)) ([]provider.Server, error) {
 	var resp playResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("miruro: play: %w", err)
 	}
 	if len(resp.Tracks) == 0 {
 		return nil, errors.New("miruro: play response has no tracks")
+	}
+	if record != nil {
+		providerURLs := map[string][]string{}
+		for _, t := range resp.Tracks {
+			for _, prov := range t.Providers {
+				for _, srv := range prov.Servers {
+					for _, st := range srv.Streams {
+						if st.URL != "" {
+							providerURLs[prov.Provider] = append(providerURLs[prov.Provider], st.URL)
+						}
+					}
+				}
+			}
+		}
+		for name, cfg := range resp.Config {
+			if !cfg.HLS.Query.Enabled || len(cfg.HLS.Query.Raw) == 0 {
+				continue
+			}
+			params := url.Values{}
+			for k, v := range cfg.HLS.Query.Raw {
+				switch tv := v.(type) {
+				case string:
+					if tv != "" {
+						params.Set(k, tv)
+					}
+				case float64:
+					params.Set(k, strconv.FormatFloat(tv, 'f', -1, 64))
+				}
+			}
+			if len(params) > 0 {
+				record(name, params, providerURLs[name])
+			}
+		}
 	}
 	seen := map[string]bool{}
 	out := make([]provider.Server, 0)
@@ -664,6 +805,9 @@ func (p *Provider) Stream(ctx context.Context, rawURL string, opts url.Values) p
 		out.Source, out.Type = rawURL, "hls"
 		if len(headers) > 0 {
 			out.Headers = headers
+		}
+		if q := p.queryForHost(u.Hostname()); len(q) > 0 {
+			out.Query = q
 		}
 		return out
 	case strings.Contains(lowerPath, ".mp4"):

@@ -5,15 +5,20 @@ package hls
 import (
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 )
 
 var uriAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
 
 // Headers are the upstream request headers a provider's CDN requires.
+// Query holds extra query parameters the provider's CDN expects on every
+// media request (miruro's "bee" provider sends a skip token this way); they
+// are forwarded upstream and embedded in every rewritten URL.
 type Headers struct {
 	Referer string
 	Origin  string
+	Query   url.Values
 }
 
 // Rewrite resolves every non-comment URI line and every URI="..." attribute
@@ -54,5 +59,48 @@ func ProxyURL(base *url.URL, ref string, h Headers) string {
 	if h.Origin != "" {
 		out += "&org=" + url.QueryEscape(h.Origin)
 	}
+	if len(h.Query) > 0 {
+		// The proxy handler re-applies these params to whatever URL it
+		// fetches (master, variant, key, segment), so they survive the
+		// relative-resolution that drops the master URL's query string.
+		out += "&q=" + url.QueryEscape(encodeQueryParams(h.Query))
+	}
 	return out
+}
+
+// encodeQueryParams serializes extra query params deterministically (sorted
+// keys) so rewritten URLs are stable byte-for-byte.
+func encodeQueryParams(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		for _, v := range q[k] {
+			if b.Len() > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(url.QueryEscape(k))
+			b.WriteByte('=')
+			b.WriteString(url.QueryEscape(v))
+		}
+	}
+	return b.String()
+}
+
+// ParseQueryParams reverses encodeQueryParams.
+func ParseQueryParams(s string) url.Values {
+	if s == "" {
+		return nil
+	}
+	q, err := url.ParseQuery(s)
+	if err != nil || len(q) == 0 {
+		return nil
+	}
+	return q
 }

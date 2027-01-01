@@ -65,7 +65,10 @@ type Source struct {
 	Tracks  []Track           `json:"tracks,omitempty"`
 	Embed   string            `json:"embed,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
-	Error   string            `json:"error,omitempty"`
+	// Query holds provider-mandated query params for HLS media requests
+	// (e.g. miruro "bee"'s skip token); the player relays them to /api/hls.
+	Query map[string][]string `json:"query,omitempty"`
+	Error string              `json:"error,omitempty"`
 }
 
 // Info describes a provider for /api/providers.

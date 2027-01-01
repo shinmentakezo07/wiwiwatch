@@ -34,7 +34,7 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/catalog?section=…` | Unified catalog browse (`trending`, `popular`, `latest`, `upcoming`, `new`, `top`), deduped across providers; `providers=a,b`, `page`, `per_page` |
 | `GET /api/{provider}/search?q=…` | Search anime by name → `{results, page, hasMore, total, …}` (`page`, `per_page`) |
 | `GET /api/{provider}/catalog?section=…` | Single-provider catalog section (same paging fields) |
-| `GET /api/{provider}/episodes/{animeId}` | Normalized episode list |
+| `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min) |
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
 | `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
@@ -67,6 +67,20 @@ Normalized shapes (`internal/provider`):
 4. Pick an episode → servers load; the first server plays automatically
    (HLS through `/api/hls`, MP4 directly, or iframe embed as fallback).
 5. `← Back to search` keeps the previous result list.
+
+### Playback logic
+
+- Status reflects real media events (`playing`, `waiting`/buffering, `pause`,
+  `ended`); if the browser blocks unmuted autoplay it shows
+  `Ready — press play` instead of claiming it is playing.
+- HLS: hls.js retries fatal network errors twice (`startLoad`) and media errors
+  twice (`recoverMediaError`); if it still fails, the next untried server for
+  the episode is selected automatically (up to 4 attempts per episode).
+- MP4 / native HLS errors and `/stream` resolve errors use the same
+  next-server fallback; embeds load in an iframe with autoplay/fullscreen
+  permissions.
+- Every switch tears down hls.js, MSE buffers, videos and iframes, and stale
+  async resolutions are ignored via a playback token.
 
 Playback flow: `search?q=…` → pick a result `id` → `episodes` → pick an
 episode `id` → `servers` → pick a server → `stream` with its URL (and
@@ -164,6 +178,11 @@ failing:
   Playback then goes through the shared resolvers. Matches and servers are
   cached for 5 minutes. Upstream 403 HTML challenge pages are reported as a
   short `HTTP 403 (Cloudflare challenge; …)` message instead of raw HTML.
+- **Circuit breaker:** after 3 consecutive 403s the origin is marked
+  unreachable for 5 minutes and every search/episodes/servers call skips the
+  live request entirely, going straight to the fallback (a 200 anywhere
+  resets it). Without it, every request pays for a doomed round-trip to a
+  Cloudflare challenge page.
 - The real miruro path is still tried first and used whenever `MIRURO_BASE` is
   reachable.
 
@@ -233,6 +252,7 @@ internal/aniwatch/          aniwatch client, embed resolvers, adapter
 internal/aniyan/            aniyan client + adapter
 internal/miruro/            miruro client (catalog v1 + legacy), adapter
 internal/reanime/           reanime client (devalue __data.json + flix), adapter
+internal/cache/               generic bounded TTL cache (search pages, episode lists, fallback servers)
 internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting
 internal/hls/               playlist rewriter (carries Referer/Origin)
@@ -244,8 +264,15 @@ internal/api/               gateway routes, HLS proxy, embedded UI
 - `/api/hls` is an open proxy — add a host allowlist before public exposure.
 - Miruro live API is Cloudflare-blocked from this environment; logic is
   covered by unit tests + HAR fixtures, CDN playback verified directly.
-- Miruro's `bee` provider config mentions segment rewriting (`proxy.rotate`,
-  `hls.segments.origin`, `hls.query`); not implemented — direct URLs are used.
+- Miruro's provider config (`proxy.rotate`, `hls.segments.origin`,
+  `hls.query`) is partially implemented: `hls.query` params (the `bee`
+  provider's `skip` token) are parsed from play responses, remembered per
+  media host and attached by `stream` as `query`; the frontend relays them to
+  `/api/hls?q=…`, which appends them to every playlist/segment fetch (relative
+  segment URIs resolve without the master URL's query, so the token would
+  otherwise be lost). `hls.segments.origin` routing is served by `/api/hls`
+  itself; `proxy.rotate` (rotating multiple proxy origins) stays unimplemented —
+  the gateway has a single proxy origin.
 - Reanime playback is iframe-only: flixcloud.cc challenges this server with
   Cloudflare and its HLS is WASM/AES encrypted. The embed URL is returned
   decorated the same way reanime's own player does.

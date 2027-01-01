@@ -213,6 +213,8 @@ const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime'];
 
 let currentServerBtn = null;
 let currentHls = null;
+let currentServerList = [];
+let playbackTries = 0;
 let playToken = 0;
 let searchPage = 1;
 let searchHasMore = false;
@@ -491,6 +493,8 @@ async function loadServers(){
   setStatus('Loading servers…');
   stopPlayback();
   clearServerSelection();
+  currentServerList = [];
+  playbackTries = 0;
   try{
     const data = await getJSON('/api/' + encodeURIComponent(currentProvider) + '/servers/' + encodeURIComponent(epId));
     const box = $('servers');
@@ -512,19 +516,45 @@ async function loadServers(){
         b.addEventListener('click', () => playServer(s, b));
         wrap.appendChild(b);
         g.appendChild(wrap);
+        currentServerList.push({server: s, btn: b, tried: false});
       }
       box.appendChild(g);
     }
-    setStatus(data.servers.length + ' servers (' + currentProvider + ')');
-    const first = box.querySelector('button');
-    if (first) first.click();
+    if (!currentServerList.length){
+      setStatus('No servers found for this episode.');
+      return;
+    }
+    setStatus(currentServerList.length + ' servers (' + currentProvider + ')');
+    playServer(currentServerList[0].server, currentServerList[0].btn);
   }catch(e){ setStatus('Error: ' + e.message); }
+}
+
+// Auto-fallback: when a server fails to resolve or play, try the next untried
+// server for this episode (bounded so a broken episode cannot loop forever).
+function tryNextServer(reason){
+  const next = currentServerList.find(e => !e.tried);
+  if (!next || playbackTries >= 4){
+    stopPlayback();
+    clearServerSelection();
+    setStatus('Playback failed (' + reason + ') — try another server.');
+    return;
+  }
+  playbackTries++;
+  next.tried = true;
+  setStatus('Trying ' + next.server.name + '…');
+  playServer(next.server, next.btn);
+}
+
+function failPlayback(reason){
+  stopPlayback();
+  tryNextServer(reason);
 }
 
 async function playServer(server, btn){
   if (currentServerBtn) currentServerBtn.classList.remove('active');
   currentServerBtn = btn;
   btn.classList.add('active');
+  for (const e of currentServerList){ if (e.btn === btn) e.tried = true; }
   setStatus('Resolving ' + server.name + '…');
   const token = playToken;
   let src;
@@ -534,19 +564,45 @@ async function playServer(server, btn){
     if (h.Referer) url += '&referer=' + encodeURIComponent(h.Referer);
     if (h.Origin) url += '&origin=' + encodeURIComponent(h.Origin);
     src = await getJSON(url);
-  }catch(e){ setStatus('Error: ' + e.message); return; }
+  }catch(e){
+    if (token === playToken) failPlayback('resolve error');
+    return;
+  }
   if (token !== playToken) return; // a newer episode/server selection superseded this
   if (!src.source || src.type === 'embed'){
-    setStatus(src.error ? ('Direct source unavailable (' + src.error + '), using iframe embed.') : 'Direct source unavailable, using iframe embed.');
     playIframe(src.embed || server.url);
     return;
   }
-  if (src.type === 'hls') playHLS(src.source, src.headers || {});
+  if (src.type === 'hls') playHLS(src.source, src.headers || {}, src.query || {});
   else playMP4(src.source, src.tracks || []);
+}
+
+function wireVideoEvents(v, label, token){
+  v.addEventListener('playing', () => { if (token === playToken) setStatus('Playing (' + label + ')'); });
+  v.addEventListener('waiting', () => { if (token === playToken) setStatus('Buffering…'); });
+  v.addEventListener('ended', () => { if (token === playToken) setStatus('Ended'); });
+  v.addEventListener('pause', () => {
+    if (token === playToken && !v.ended && v.currentTime > 0) setStatus('Paused');
+  });
+}
+
+function attemptPlay(v, label, token){
+  const p = v.play();
+  if (p && p.catch){
+    p.catch(err => {
+      if (token !== playToken) return;
+      if (err && err.name === 'NotAllowedError'){
+        setStatus('Ready (' + label + ') — press play');
+      } else if (err && err.name !== 'AbortError'){
+        setStatus('Playback error: ' + (err.message || err.name));
+      }
+    });
+  }
 }
 
 function playMP4(url, tracks){
   stopPlayback();
+  const token = playToken;
   const v = document.createElement('video');
   v.controls = true;
   v.autoplay = true;
@@ -559,20 +615,35 @@ function playMP4(url, tracks){
     tr.default = !!t.default;
     v.appendChild(tr);
   }
-  v.addEventListener('error', () => setStatus('Playback error — try another server or use iframe.'));
+  wireVideoEvents(v, 'MP4', token);
+  v.addEventListener('error', () => {
+    if (token === playToken) failPlayback('video error');
+  });
   player.appendChild(v);
-  setStatus('Playing (MP4)');
+  attemptPlay(v, 'MP4', token);
 }
 
-function playHLS(url, headers){
+function playHLS(url, headers, query){
   stopPlayback();
+  const token = playToken;
   let proxied = '/api/hls?url=' + encodeURIComponent(url);
   if (headers.Referer) proxied += '&ref=' + encodeURIComponent(headers.Referer);
   if (headers.Origin) proxied += '&org=' + encodeURIComponent(headers.Origin);
+  // Provider-mandated params (miruro "bee" skip token): the proxy appends
+  // them to every playlist/segment fetch in the chain.
+  const qParts = [];
+  for (const k of Object.keys(query || {})){
+    const vs = Array.isArray(query[k]) ? query[k] : [query[k]];
+    for (const v of vs) qParts.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+  }
+  if (qParts.length){
+    proxied += '&q=' + encodeURIComponent(qParts.join('&'));
+  }
   const v = document.createElement('video');
   v.controls = true;
   v.autoplay = true;
   player.appendChild(v);
+  wireVideoEvents(v, 'HLS', token);
   if (window.Hls && Hls.isSupported()){
     // Bounded buffers keep memory flat during long episodes / many switches.
     const hls = new Hls({
@@ -583,30 +654,52 @@ function playHLS(url, headers){
       enableWorker: true
     });
     currentHls = hls;
+    let netRetries = 0, mediaRetries = 0;
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (currentHls === hls) attemptPlay(v, 'HLS', token);
+    });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      if (currentHls !== hls || !d.fatal) return;
+      if (d.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2){
+        netRetries++;
+        setStatus('Network error — retrying…');
+        hls.startLoad();
+        return;
+      }
+      if (d.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2){
+        mediaRetries++;
+        setStatus('Media error — recovering…');
+        hls.recoverMediaError();
+        return;
+      }
+      currentHls = null;
+      try { hls.stopLoad(); hls.detachMedia(); hls.destroy(); } catch(e){}
+      failPlayback('HLS ' + (d.details || 'error'));
+    });
     hls.loadSource(proxied);
     hls.attachMedia(v);
-    hls.on(Hls.Events.ERROR, (_, d) => {
-      if (d.fatal){
-        setStatus('HLS error: ' + d.details + ' — try another server.');
-        if (currentHls === hls){ currentHls = null; }
-        try { hls.destroy(); } catch(e){}
-      }
-    });
-    setStatus('Playing (HLS via proxy)');
   } else if (v.canPlayType('application/vnd.apple.mpegurl')){
     v.src = proxied;
-    setStatus('Playing (native HLS)');
+    v.addEventListener('error', () => {
+      if (token === playToken) failPlayback('native HLS error');
+    });
+    attemptPlay(v, 'HLS', token);
   } else {
     setStatus('No HLS support in this browser.');
+    failPlayback('no HLS support');
   }
 }
 
 function playIframe(url){
   stopPlayback();
+  const token = playToken;
   const f = document.createElement('iframe');
   f.src = url;
   f.allowFullscreen = true;
+  f.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
+  f.addEventListener('load', () => { if (token === playToken) setStatus('Playing (embed iframe)'); });
   player.appendChild(f);
+  setStatus('Loading embed…');
 }
 
 /* ---------------- events ---------------- */

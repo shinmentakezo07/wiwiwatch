@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/titlematch"
 )
@@ -394,22 +395,11 @@ func fetchEpisodeAnimeID(ctx context.Context, episodeURL string) string {
 
 // ---------- episode count cache ----------
 
-type epCountEntry struct {
-	n       int
-	expires time.Time
-}
-
-var (
-	epCountMu    sync.Mutex
-	epCountCache = map[string]epCountEntry{}
-)
+var epCountCache = cache.New[int](2000, 10*time.Minute)
 
 func episodeTotal(ctx context.Context, animeID string) (int, error) {
-	epCountMu.Lock()
-	e, ok := epCountCache[animeID]
-	epCountMu.Unlock()
-	if ok && time.Now().Before(e.expires) {
-		return e.n, nil
+	if n, ok := epCountCache.Get(animeID); ok {
+		return n, nil
 	}
 	var resp struct {
 		Status     bool   `json:"status"`
@@ -423,12 +413,7 @@ func episodeTotal(ctx context.Context, animeID string) (int, error) {
 	if n == 0 {
 		n = len(parseEpisodes(resp.HTML))
 	}
-	epCountMu.Lock()
-	if len(epCountCache) >= 2000 {
-		epCountCache = map[string]epCountEntry{}
-	}
-	epCountCache[animeID] = epCountEntry{n: n, expires: time.Now().Add(10 * time.Minute)}
-	epCountMu.Unlock()
+	epCountCache.Put(animeID, n)
 	return n, nil
 }
 

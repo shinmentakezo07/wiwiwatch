@@ -11,14 +11,18 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 )
 
 type fakeProvider struct {
-	name  string
-	page  provider.SearchPage
-	err   error
-	calls int32
+	name     string
+	page     provider.SearchPage
+	err      error
+	calls    int32
+	eps      []provider.Episode
+	epsCalls int32
+	epsErr   error
 }
 
 func (f *fakeProvider) Info() provider.Info {
@@ -36,7 +40,8 @@ func (f *fakeProvider) Catalog(context.Context, string, url.Values) (provider.Se
 }
 
 func (f *fakeProvider) Episodes(context.Context, string, url.Values) ([]provider.Episode, error) {
-	return nil, nil
+	atomic.AddInt32(&f.epsCalls, 1)
+	return f.eps, f.epsErr
 }
 
 func (f *fakeProvider) Servers(context.Context, string, url.Values) ([]provider.Server, error) {
@@ -119,6 +124,32 @@ func TestHLSProxyForwardsReferer(t *testing.T) {
 	}
 }
 
+func TestHLSProxyAppliesExtraQueryParams(t *testing.T) {
+	var upstreamRaw string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamRaw = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nseg0.ts\n")
+	}))
+	defer up.Close()
+
+	h := New()
+	q := url.QueryEscape(up.URL + "/hls/index.m3u8?token=T")
+	extra := url.QueryEscape("skip=8sG45")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/hls?url="+q+"&q="+extra, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("playlist status = %d, body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(upstreamRaw, "token=T") || !strings.Contains(upstreamRaw, "skip=8sG45") {
+		t.Errorf("upstream query = %q, want token and skip present", upstreamRaw)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "&q="+extra) {
+		t.Errorf("rewritten segment lost q: %s", body)
+	}
+}
+
 func TestHLSAllowlist(t *testing.T) {
 	t.Setenv("HLS_ALLOWED_HOSTS", "allowed.example, cdn.example")
 	h := New()
@@ -152,7 +183,7 @@ func TestUnifiedSearchGroupsAndErrors(t *testing.T) {
 	bad := &fakeProvider{name: "bad", err: context.DeadlineExceeded}
 	s := &server{
 		providers:   map[string]provider.Provider{"a": a, "b": b, "bad": bad},
-		searchCache: map[string]searchCacheEntry{},
+		searchCache: cache.New[provider.SearchPage](500, searchCacheTTL),
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/search?q=naruto", nil)
@@ -213,7 +244,7 @@ func TestUnifiedSearchGroupsAndErrors(t *testing.T) {
 
 func TestSearchCache(t *testing.T) {
 	f := &fakeProvider{name: "fake", page: provider.SearchPage{Results: []provider.SearchResult{{ID: "1", Title: "Naruto"}}, Page: 1}}
-	s := &server{providers: map[string]provider.Provider{"fake": f}, searchCache: map[string]searchCacheEntry{}}
+	s := &server{providers: map[string]provider.Provider{"fake": f}, searchCache: cache.New[provider.SearchPage](500, searchCacheTTL)}
 	q := url.Values{"q": {"Naruto"}, "page": {"1"}}
 	for i := 0; i < 3; i++ {
 		pg, err := s.cachedSearch(context.Background(), "fake", f, "naruto", q)
@@ -236,6 +267,51 @@ func TestSearchCache(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&bad.calls); n != 2 {
 		t.Errorf("error result was cached, calls=%d", n)
+	}
+}
+
+func TestEpisodesCache(t *testing.T) {
+	f := &fakeProvider{name: "fake", eps: []provider.Episode{{Number: 1, ID: "1:1", Title: "Ep 1"}}}
+	s := &server{
+		providers:    map[string]provider.Provider{"fake": f},
+		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
+		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
+	}
+	for i := 0; i < 3; i++ {
+		eps, err := s.cachedEpisodes(context.Background(), "fake", f, "1", url.Values{})
+		if err != nil || len(eps) != 1 || eps[0].ID != "1:1" {
+			t.Fatalf("cachedEpisodes = %+v, %v", eps, err)
+		}
+	}
+	if n := atomic.LoadInt32(&f.epsCalls); n != 1 {
+		t.Errorf("upstream Episodes called %d times, want 1", n)
+	}
+	// Different anime id is a different cache key.
+	_, _ = s.cachedEpisodes(context.Background(), "fake", f, "2", url.Values{})
+	if n := atomic.LoadInt32(&f.epsCalls); n != 2 {
+		t.Errorf("Episodes called %d times after id change, want 2", n)
+	}
+	// Returned slice is a copy.
+	eps, _ := s.cachedEpisodes(context.Background(), "fake", f, "1", url.Values{})
+	eps[0].Title = "mutated"
+	again, _ := s.cachedEpisodes(context.Background(), "fake", f, "1", url.Values{})
+	if again[0].Title == "mutated" {
+		t.Error("cache returned shared slice")
+	}
+	// Errors and empty lists are not cached.
+	bad := &fakeProvider{name: "bad", epsErr: context.DeadlineExceeded}
+	for i := 0; i < 2; i++ {
+		_, _ = s.cachedEpisodes(context.Background(), "bad", bad, "1", url.Values{})
+	}
+	if n := atomic.LoadInt32(&bad.epsCalls); n != 2 {
+		t.Errorf("error result was cached, calls=%d", n)
+	}
+	empty := &fakeProvider{name: "empty"}
+	for i := 0; i < 2; i++ {
+		_, _ = s.cachedEpisodes(context.Background(), "empty", empty, "1", url.Values{})
+	}
+	if n := atomic.LoadInt32(&empty.epsCalls); n != 2 {
+		t.Errorf("empty result was cached, calls=%d", n)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/titlematch"
 )
@@ -25,11 +26,6 @@ var (
 )
 
 const fallbackTTL = 5 * time.Minute
-
-type cachedServers struct {
-	servers []provider.Server
-	expires time.Time
-}
 
 // fallbackProvider is the subset of another gateway provider used when miruro
 // itself is unreachable. Tests inject fakes through it.
@@ -91,38 +87,31 @@ func (p *Provider) titleFor(ctx context.Context, id string) string {
 	return ""
 }
 
+// fallbackServersCache lazily initializes the cache so a zero-value Provider
+// still caches.
+func (p *Provider) fallbackServersCache() *cache.Cache[[]provider.Server] {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fallbackCache == nil {
+		p.fallbackCache = cache.New[[]provider.Server](500, fallbackTTL)
+	}
+	return p.fallbackCache
+}
+
 func (p *Provider) cachedFallback(episodeID string) ([]provider.Server, bool) {
-	p.mu.RLock()
-	c, ok := p.fallbackCache[episodeID]
-	p.mu.RUnlock()
-	if !ok || time.Now().After(c.expires) {
+	servers, ok := p.fallbackServersCache().Get(episodeID)
+	if !ok {
 		return nil, false
 	}
-	out := make([]provider.Server, len(c.servers))
-	copy(out, c.servers)
+	out := make([]provider.Server, len(servers))
+	copy(out, servers)
 	return out, true
 }
 
 func (p *Provider) storeFallback(episodeID string, servers []provider.Server) {
 	cp := make([]provider.Server, len(servers))
 	copy(cp, servers)
-	p.mu.Lock()
-	if p.fallbackCache == nil {
-		p.fallbackCache = map[string]cachedServers{}
-	}
-	now := time.Now()
-	if len(p.fallbackCache) >= 500 {
-		for k, v := range p.fallbackCache {
-			if now.After(v.expires) {
-				delete(p.fallbackCache, k)
-			}
-		}
-		if len(p.fallbackCache) >= 500 {
-			p.fallbackCache = map[string]cachedServers{}
-		}
-	}
-	p.fallbackCache[episodeID] = cachedServers{servers: cp, expires: now.Add(fallbackTTL)}
-	p.mu.Unlock()
+	p.fallbackServersCache().Put(episodeID, cp)
 }
 
 // ---------- AniList GraphQL ----------
@@ -338,38 +327,23 @@ type fallbackMatch struct {
 	title    string
 	episodes int
 	score    int
-	expires  time.Time
+}
+
+func (p *Provider) matchesCache() *cache.Cache[fallbackMatch] {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.matches == nil {
+		p.matches = cache.New[fallbackMatch](1000, fallbackTTL)
+	}
+	return p.matches
 }
 
 func (p *Provider) cachedMatch(animeID string) (fallbackMatch, bool) {
-	p.mu.RLock()
-	m, ok := p.matches[animeID]
-	p.mu.RUnlock()
-	if !ok || time.Now().After(m.expires) {
-		return fallbackMatch{}, false
-	}
-	return m, true
+	return p.matchesCache().Get(animeID)
 }
 
 func (p *Provider) storeMatch(animeID string, m fallbackMatch) {
-	m.expires = time.Now().Add(fallbackTTL)
-	p.mu.Lock()
-	if p.matches == nil {
-		p.matches = map[string]fallbackMatch{}
-	}
-	now := time.Now()
-	if len(p.matches) >= 1000 {
-		for k, v := range p.matches {
-			if now.After(v.expires) {
-				delete(p.matches, k)
-			}
-		}
-		if len(p.matches) >= 1000 {
-			p.matches = map[string]fallbackMatch{}
-		}
-	}
-	p.matches[animeID] = m
-	p.mu.Unlock()
+	p.matchesCache().Put(animeID, m)
 }
 
 // gatherCandidates searches aniyan and aniwatch for title and returns results

@@ -5,13 +5,17 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/titlematch"
 )
@@ -441,5 +445,142 @@ func TestStreamDirectAndHeaders(t *testing.T) {
 	}
 	if src := p.Stream(context.Background(), "not a url", nil); src.Type != "embed" || src.Error == "" {
 		t.Errorf("invalid url src = %+v", src)
+	}
+}
+
+func TestCircuitBreakerSkipsOriginAfter403s(t *testing.T) {
+	var hits int32
+	var status int32 = http.StatusForbidden
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		code := int(atomic.LoadInt32(&status))
+		if code == http.StatusOK {
+			_, _ = w.Write(encodeCatalogForTest(t, `{"data":[{"id":"abc"}]}`))
+			return
+		}
+		http.Error(w, "<html>Attention Required! | Cloudflare</html>", code)
+	}))
+	defer srv.Close()
+
+	p := &Provider{
+		C:       &Client{Base: srv.URL, HTTP: srv.Client(), UserAgent: "test"},
+		matches: cache.New[fallbackMatch](10, time.Minute),
+	}
+
+	// Two 403s are below the threshold: the next call still hits the origin.
+	for i := 0; i < breakerThreshold-1; i++ {
+		if _, err := p.get(context.Background(), "/api/v1/anime", nil); err == nil {
+			t.Fatalf("call %d should fail", i)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != breakerThreshold-1 {
+		t.Fatalf("hits = %d, want %d", got, breakerThreshold-1)
+	}
+
+	// A successful response resets the streak.
+	atomic.StoreInt32(&status, http.StatusOK)
+	if _, err := p.get(context.Background(), "/api/v1/anime", nil); err != nil {
+		t.Fatalf("reset call: %v", err)
+	}
+	atomic.StoreInt32(&status, http.StatusForbidden)
+	for i := 0; i < breakerThreshold-1; i++ {
+		_, _ = p.get(context.Background(), "/api/v1/anime", nil)
+	}
+	if !p.originAlive() {
+		t.Fatal("breaker should still be closed below threshold after reset")
+	}
+	// Threshold-th consecutive 403 opens the breaker.
+	_, _ = p.get(context.Background(), "/api/v1/anime", nil)
+	if p.originAlive() {
+		t.Fatal("breaker should be open after threshold 403s")
+	}
+	// While open, no HTTP request reaches the origin.
+	hitsAfterOpen := atomic.LoadInt32(&hits)
+	for i := 0; i < 5; i++ {
+		if _, err := p.get(context.Background(), "/api/v1/anime", nil); !errors.Is(err, errOriginDead) {
+			t.Fatalf("open breaker err = %v, want errOriginDead", err)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != hitsAfterOpen {
+		t.Errorf("origin hit %d more times while breaker open", got-hitsAfterOpen)
+	}
+
+	// Once the cooldown elapses the breaker lets a probe through.
+	p.breakerMu.Lock()
+	p.deadUntil = time.Now().Add(-time.Second)
+	p.breakerMu.Unlock()
+	atomic.StoreInt32(&status, http.StatusOK)
+	if _, err := p.get(context.Background(), "/api/v1/anime", nil); err != nil {
+		t.Fatalf("probe after cooldown: %v", err)
+	}
+	if !p.originAlive() {
+		t.Error("breaker should be closed after successful probe")
+	}
+}
+
+const playWithBeeConfig = `{"tracks":[
+  {"track":"ssub","providers":[
+    {"provider":"bee","servers":[{"server":"Vidstream-1","headers":{"Referer":"https://megaplay.buzz/"},"streams":[{"url":"https://fetch1.nexabloom.top/anime/ID/master.m3u8?token=T","format":"hls"}]}]},
+    {"provider":"sun","servers":[{"server":"icarus-2-1","streams":[{"url":"https://violet12.coastgoldhoney.top/m/KEY/master.m3u8","format":"hls"}]}]}
+  ]}],
+ "config":{"bee":{"hls":{"query":{"enabled":true,"params":{"skip":"8sG45"}}},"proxy":{"rotate":false,"segments":true}},
+           "sun":{"hls":{"query":{"enabled":false,"params":{"skip":"nope"}}}}}}`
+
+func TestParsePlayConfigRecordsQueryParams(t *testing.T) {
+	var got map[string]url.Values
+	_, err := parsePlayConfig([]byte(playWithBeeConfig), func(name string, params url.Values, urls []string) {
+		if got == nil {
+			got = map[string]url.Values{}
+		}
+		got[name] = params
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("want exactly the bee provider recorded, got %v", got)
+	}
+	if got["bee"].Get("skip") != "8sG45" {
+		t.Errorf("bee params = %v", got["bee"])
+	}
+}
+
+func TestStreamAttachesQueryForKnownHost(t *testing.T) {
+	p := NewProvider()
+	p.rememberQuery("fetch1.nexabloom.top", url.Values{"skip": {"8sG45"}})
+	src := p.Stream(context.Background(), "https://fetch1.nexabloom.top/anime/ID/master.m3u8?token=T", nil)
+	if src.Type != "hls" {
+		t.Fatalf("type = %s", src.Type)
+	}
+	if src.Query["skip"] == nil || src.Query["skip"][0] != "8sG45" {
+		t.Errorf("query = %v", src.Query)
+	}
+	// Unknown host gets no params; the map is not shared.
+	src = p.Stream(context.Background(), "https://other.example/master.m3u8", nil)
+	if src.Query != nil {
+		t.Errorf("query should be nil for unknown host, got %v", src.Query)
+	}
+}
+
+func TestServersRemembersHostQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(playWithBeeConfig))
+	}))
+	defer srv.Close()
+
+	p := &Provider{C: &Client{Base: srv.URL, HTTP: srv.Client(), UserAgent: "test"}}
+	servers, err := p.Servers(context.Background(), "abc:8", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 {
+		t.Fatalf("want 2 servers, got %d", len(servers))
+	}
+	q := p.queryForHost("fetch1.nexabloom.top")
+	if q == nil || q.Get("skip") != "8sG45" {
+		t.Fatalf("hostQuery after Servers = %v", q)
+	}
+	if q2 := p.queryForHost("violet12.coastgoldhoney.top"); q2 != nil {
+		t.Errorf("sun host should have no params, got %v", q2)
 	}
 }

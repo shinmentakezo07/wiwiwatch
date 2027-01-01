@@ -75,3 +75,21 @@ func TestRewriteCarriesHeaders(t *testing.T) {
 		t.Errorf("headers not propagated, want %q in:\n%s", want, out)
 	}
 }
+
+func TestProxyURLCarriesQueryParams(t *testing.T) {
+	base := mustURL(t, "https://ncdn.imgnex.top/anime/ID/master.m3u8?token=T")
+	h := Headers{Query: url.Values{"skip": {"8sG45"}}}
+	out := ProxyURL(base, "seg.jpg", h)
+	want := "/api/hls?url=" + url.QueryEscape("https://ncdn.imgnex.top/anime/ID/seg.jpg") +
+		"&q=" + url.QueryEscape("skip=8sG45")
+	if out != want {
+		t.Errorf("got  %q\nwant %q", out, want)
+	}
+	q := ParseQueryParams("skip=8sG45")
+	if q.Get("skip") != "8sG45" {
+		t.Errorf("ParseQueryParams = %v", q)
+	}
+	if ParseQueryParams("") != nil || ParseQueryParams("%zz") != nil {
+		t.Error("ParseQueryParams should return nil for empty or invalid input")
+	}
+}
