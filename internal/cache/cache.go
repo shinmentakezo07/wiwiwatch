@@ -6,11 +6,14 @@
 package cache
 
 import (
+	"container/list"
+	"fmt"
 	"sync"
 	"time"
 )
 
 type entry[T any] struct {
+	key     string
 	value   T
 	expires time.Time
 }
@@ -22,7 +25,8 @@ type Cache[T any] struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	max     int
-	entries map[string]entry[T]
+	order   *list.List // entry[*entry[T]], soonest expiry at the front
+	entries map[string]*list.Element
 }
 
 // New returns a cache holding at most maxEntries items, each expiring after
@@ -35,7 +39,8 @@ func New[T any](maxEntries int, ttl time.Duration) *Cache[T] {
 	return &Cache[T]{
 		ttl:     ttl,
 		max:     maxEntries,
-		entries: make(map[string]entry[T]),
+		order:   list.New(),
+		entries: make(map[string]*list.Element, maxEntries),
 	}
 }
 
@@ -47,12 +52,13 @@ func (c *Cache[T]) Get(key string) (value T, ok bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[key]
+	el, ok := c.entries[key]
 	if !ok {
 		return value, false
 	}
+	e := el.Value.(*entry[T])
 	if !time.Now().Before(e.expires) {
-		delete(c.entries, key)
+		c.removeLocked(el)
 		return value, false
 	}
 	return e.value, true
@@ -66,9 +72,18 @@ func (c *Cache[T]) Put(key string, value T) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = entry[T]{value: value, expires: time.Now().Add(c.ttl)}
+	now := time.Now()
+	if el, ok := c.entries[key]; ok {
+		e := el.Value.(*entry[T])
+		e.value = value
+		e.expires = now.Add(c.ttl)
+		c.order.MoveToBack(el)
+	} else {
+		e := &entry[T]{key: key, value: value, expires: now.Add(c.ttl)}
+		c.entries[key] = c.order.PushBack(e)
+	}
 	if len(c.entries) > c.max {
-		c.evictLocked()
+		c.evictLocked(now)
 	}
 }
 
@@ -79,33 +94,42 @@ func (c *Cache[T]) Len() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.purgeExpiredLocked()
+	c.purgeExpiredLocked(time.Now())
 	return len(c.entries)
 }
 
-// purgeExpiredLocked drops entries whose TTL has elapsed.
-func (c *Cache[T]) purgeExpiredLocked() {
-	now := time.Now()
-	for k, e := range c.entries {
-		if !now.Before(e.expires) {
-			delete(c.entries, k)
+func (c *Cache[T]) removeLocked(el *list.Element) {
+	e := el.Value.(*entry[T])
+	delete(c.entries, e.key)
+	c.order.Remove(el)
+}
+
+// purgeExpiredLocked drops entries whose TTL has elapsed. Entries share one
+// fixed TTL and are ordered by expiry, so expired entries are at the front.
+func (c *Cache[T]) purgeExpiredLocked(now time.Time) {
+	for {
+		front := c.order.Front()
+		if front == nil {
+			return
 		}
+		e := front.Value.(*entry[T])
+		if now.Before(e.expires) {
+			return
+		}
+		c.removeLocked(front)
 	}
 }
 
 // evictLocked brings the cache back under its bound: expired entries first,
-// then the entries expiring soonest.
-func (c *Cache[T]) evictLocked() {
-	c.purgeExpiredLocked()
+// then the soonest-expiring entries, all from the front in O(1) each.
+func (c *Cache[T]) evictLocked(now time.Time) {
+	c.purgeExpiredLocked(now)
 	for len(c.entries) > c.max {
-		oldestKey := ""
-		oldestExp := time.Time{}
-		for k, e := range c.entries {
-			if oldestKey == "" || e.expires.Before(oldestExp) {
-				oldestKey, oldestExp = k, e.expires
-			}
+		front := c.order.Front()
+		if front == nil {
+			return
 		}
-		delete(c.entries, oldestKey)
+		c.removeLocked(front)
 	}
 }
 
@@ -149,12 +173,24 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (T, error) {
 	g.m[key] = c
 	g.mu.Unlock()
 
+	// Deferred so a panicking fn still frees the key and releases its waiters;
+	// otherwise every later caller for key blocks in wg.Wait forever. Waiters
+	// get the error rather than a zero value, and the panic still reaches the
+	// caller that ran fn.
+	defer func() {
+		rec := recover()
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+		if rec != nil {
+			c.err = fmt.Errorf("cache: call for %q panicked: %v", key, rec)
+		}
+		c.wg.Done()
+		if rec != nil {
+			panic(rec)
+		}
+	}()
+
 	c.val, c.err = fn()
-	c.wg.Done()
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-
 	return c.val, c.err
 }

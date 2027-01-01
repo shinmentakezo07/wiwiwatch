@@ -20,8 +20,17 @@ go run ./cmd/server            # PORT env, default 8080
 go test ./...
 ```
 
-Then open http://localhost:8080. Pick a provider, enter an ID and hit
-**Load Episodes**.
+Then open http://localhost:8080 — the embedded React app (built from `web/`)
+loads the catalog, search, detail and watch views.
+
+Frontend development (Vite dev server proxies `/api` to `:8080`):
+
+```bash
+cd web
+npm install
+npm run dev                    # http://localhost:5173
+npm run build                  # writes internal/api/web/dist (embedded by go build)
+```
 
 ## Gateway API
 
@@ -57,16 +66,20 @@ Normalized shapes (`internal/provider`):
 
 ## UI flow
 
-0. The home view loads the **Trending** unified catalog; tabs switch between
-   Trending / Popular / Latest / Upcoming, with Load more pagination.
+0. The home view shows a featured **Trending** hero, a **Continue watching**
+   rail (local history + progress), and catalog rows for Trending / Popular /
+   Latest / New / Upcoming / Top, each with Load more pagination.
 1. Search by name with scope **all providers** (unified, deduped by title) or a
    single provider.
 2. Click a result → **detail view**: poster, title, format, year, status,
-   episode count, genres, synopsis, and the list of providers that have it.
-3. Pick a provider tab → episodes load for that provider.
-4. Pick an episode → servers load; the first server plays automatically
-   (HLS through `/api/hls`, MP4 directly, or iframe embed as fallback).
-5. `← Back to search` keeps the previous result list.
+   episode count, genres, synopsis, and provider tabs for sources that have it.
+3. Pick a provider tab → episodes load for that provider (filter/sort, watched
+   markers, Continue/Start button).
+4. Pick an episode → **watch view**: servers load; the first SUB server plays
+   automatically (HLS through `/api/hls`, MP4 directly, or iframe embed as
+   fallback), with auto-fallback to the next server on failure, prev/next
+   episode, autoplay-next toggle, resume progress and episode sidebar.
+5. `← Details` returns to the title; browser back keeps the previous result list.
 
 ### Playback logic
 
@@ -241,6 +254,9 @@ Captured in `reanime.cz.har` and re-verified live:
 | `REANIME_BASE` | `https://reanime.cz` | Reanime origin |
 | `REANIME_UA` | desktop Chrome UA | User-Agent override |
 | `HLS_ALLOWED_HOSTS` | – (any host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`) |
+| `HLS_MAX_SEGMENT_BYTES` | `67108864` (64 MiB) | Cap on one HLS segment response; larger segments are refused |
+| `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second |
+| `HLS_TRUST_PROXY` | – | Set to `1` behind a reverse proxy so `X-Forwarded-For` keys the per-client throttle |
 | `UPSTREAM_RPS` | `8` | Per-host requests/second limit for metadata calls (search, episodes, servers, resolvers) |
 
 ## Layout
@@ -256,7 +272,8 @@ internal/cache/               generic bounded TTL cache (search pages, episode l
 internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting
 internal/hls/               playlist rewriter (carries Referer/Origin)
-internal/api/               gateway routes, HLS proxy, embedded UI
+internal/api/               gateway routes, HLS proxy, embedded SPA (web/dist)
+web/                        Vite + React + TypeScript + Tailwind v4 frontend
 ```
 
 ## Known limitations
