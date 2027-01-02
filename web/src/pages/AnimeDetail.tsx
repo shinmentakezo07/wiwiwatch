@@ -36,8 +36,9 @@ import { cx, formatStatus, orderedProviders, plainText, providerMeta } from '../
 type EpisodeView = 'grid' | 'list'
 type StatusFilter = 'all' | 'unwatched' | 'watched'
 
-// EpisodeTile renders one card in the grid layout. Its thumbnail state is
-// local so a broken image on one episode never affects its siblings.
+// EpisodeTile renders one poster card in the grid layout. The thumbnail is
+// the visual anchor; its load state is local so a broken image on one
+// episode never affects its siblings.
 function EpisodeTile({
   ep,
   pct,
@@ -60,53 +61,65 @@ function EpisodeTile({
       onClick={onPlay}
       style={{ animationDelay: `${delay}ms` }}
       className={cx(
-        'group relative flex animate-fade-up items-center gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left ring-1 transition duration-200 ease-settle active:scale-[0.99]',
+        'group relative flex animate-fade-up flex-col overflow-hidden rounded-2xl text-left ring-1 transition duration-200 ease-settle hover:-translate-y-0.5 active:scale-[0.99]',
         isContinue
-          ? 'bg-iris-500/15 ring-iris-400/40 hover:bg-iris-500/25'
-          : 'bg-white/[0.04] ring-white/5 hover:bg-white/10 hover:ring-white/15',
+          ? 'bg-iris-500/10 ring-iris-400/40 hover:ring-iris-400/60'
+          : 'bg-white/[0.03] ring-white/5 hover:bg-white/[0.06] hover:ring-white/15',
       )}
     >
-      <span className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-ink-800 ring-1 ring-white/5 transition duration-200 ease-settle group-hover:ring-white/20">
-        {showThumb && (
+      <span className="relative block aspect-video w-full overflow-hidden bg-ink-900">
+        {showThumb ? (
           <img
             src={ep.image}
             alt=""
             aria-hidden
             loading="lazy"
             onError={() => setThumbFailed(true)}
-            className="absolute inset-0 h-full w-full object-cover opacity-60 transition duration-200 ease-settle group-hover:opacity-85"
+            className="absolute inset-0 h-full w-full object-cover transition duration-300 ease-settle group-hover:scale-[1.04]"
           />
-        )}
-        <span className="relative font-display text-xs font-bold text-mist-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
-          {ep.number || '–'}
-        </span>
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
-          <span className="block truncate text-sm font-medium text-mist-100">
-            {ep.title || `Episode ${ep.number}`}
+        ) : (
+          <span className="flex h-full w-full items-center justify-center bg-gradient-to-br from-white/[0.06] to-transparent font-display text-2xl font-extrabold text-mist-500">
+            {ep.number || '–'}
           </span>
-          {isContinue && <Badge className="shrink-0">Up next</Badge>}
+        )}
+        <span className="absolute left-2 top-2 rounded-full bg-ink-950/80 px-2 py-0.5 font-display text-[11px] font-bold text-white ring-1 ring-white/15 backdrop-blur">
+          Ep {ep.number || '–'}
+        </span>
+        {isContinue && (
+          <span className="absolute right-2 top-2 rounded-full bg-iris-500 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white shadow-lg shadow-iris-500/40">
+            Up next
+          </span>
+        )}
+        {pct !== undefined && pct < 100 && (
+          <span className="absolute bottom-2 right-2 rounded-full bg-ink-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-mist-200 backdrop-blur">
+            {pct}%
+          </span>
+        )}
+        <span
+          aria-hidden
+          className="absolute inset-0 flex items-center justify-center bg-ink-950/0 transition duration-200 ease-settle group-hover:bg-ink-950/35"
+        >
+          <Play className="h-8 w-8 translate-y-0.5 fill-white text-white opacity-0 drop-shadow-lg transition duration-200 ease-settle group-hover:opacity-100" />
         </span>
         {pct !== undefined && (
-          <span className="mt-0.5 block text-[11px] text-mist-500">
-            {pct >= 100 ? 'Watched' : `${pct}% watched`}
+          <span className="absolute inset-x-0 bottom-0 h-1 bg-white/10">
+            <span
+              className="block h-full bg-mist-100 transition-[width] duration-300 ease-settle"
+              style={{ width: `${pct}%` }}
+            />
           </span>
         )}
       </span>
-      {pct !== undefined ? (
-        <Check className="h-4 w-4 shrink-0 text-mint-400" />
-      ) : (
-        <Play className="h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
-      )}
-      {pct !== undefined && (
-        <span className="absolute inset-x-0 bottom-0 h-0.5 bg-white/10">
-          <span
-            className="block h-full bg-mist-100 transition-[width] duration-300 ease-settle"
-            style={{ width: `${pct}%` }}
-          />
+      <span className="flex min-w-0 items-center gap-2 px-3 py-2.5">
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-mist-100">
+          {ep.title || `Episode ${ep.number}`}
         </span>
-      )}
+        {pct !== undefined ? (
+          <Check className="h-4 w-4 shrink-0 text-mint-400" />
+        ) : (
+          <Play className="h-3 w-3 shrink-0 fill-current text-mist-500 transition group-hover:text-white" />
+        )}
+      </span>
     </button>
   )
 }
@@ -149,8 +162,8 @@ function EpisodeRow({
           style={{ width: `${pct}%` }}
         />
       )}
-      {showThumb && (
-        <span className="relative h-8 w-14 shrink-0 overflow-hidden rounded-md bg-ink-800 ring-1 ring-white/10">
+      <span className="relative h-11 w-[72px] shrink-0 overflow-hidden rounded-lg bg-ink-900 ring-1 ring-white/10 transition duration-200 ease-settle group-hover:ring-white/25">
+        {showThumb ? (
           <img
             src={ep.image}
             alt=""
@@ -159,8 +172,15 @@ function EpisodeRow({
             onError={() => setThumbFailed(true)}
             className="h-full w-full object-cover"
           />
-        </span>
-      )}
+        ) : (
+          <span className="flex h-full w-full items-center justify-center font-display text-sm font-extrabold text-mist-600">
+            {ep.number || '–'}
+          </span>
+        )}
+        {pct !== undefined && pct >= 100 && (
+          <span className="absolute inset-0 bg-mint-500/15 ring-1 ring-inset ring-mint-400/30" />
+        )}
+      </span>
       <span className="relative w-8 shrink-0 text-center font-display text-xs font-bold text-mist-400">
         {ep.number || '–'}
       </span>
@@ -704,9 +724,9 @@ export function AnimeDetail() {
               {error ? (
                 <ErrorNote message={error} onRetry={() => setNonce((n) => n + 1)} />
               ) : loading ? (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                   {Array.from({ length: 12 }).map((_, i) => (
-                    <div key={i} className="skeleton h-[58px] rounded-xl" />
+                    <div key={i} className="skeleton h-[158px] rounded-2xl" />
                   ))}
                 </div>
               ) : visible.length === 0 ? (
@@ -719,7 +739,7 @@ export function AnimeDetail() {
                   </p>
                 </div>
               ) : view === 'grid' ? (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                   {paged.map((ep, i) => (
                     <EpisodeTile
                       key={ep.id}
