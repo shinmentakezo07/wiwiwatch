@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
@@ -31,7 +31,7 @@ import {
   userReady,
 } from '../lib/storage'
 import type { Episode, UnifiedResult } from '../lib/types'
-import { cx, formatStatus, orderedProviders, plainText, providerMeta } from '../lib/utils'
+import { cx, formatStatus, isDataProvider, orderedProviders, plainText, providerMeta } from '../lib/utils'
 
 type EpisodeView = 'grid' | 'list'
 type StatusFilter = 'all' | 'unwatched' | 'watched'
@@ -224,10 +224,58 @@ export function AnimeDetail() {
   const description = item?.description || result?.description || ''
   const genres = item?.genres || result?.genres || []
 
-  const tabs = useMemo(
-    () => orderedProviders([...(item ? Object.keys(item.providers) : []), provider]),
-    [item, provider],
+  // anilist/jikan are metadata-only: never offer them as watch sources.
+  // Sources found by the all-sources lookup below are merged into the watch
+  // tabs so every streaming provider that carries the title is selectable.
+  const [sources, setSources] = useState<UnifiedResult | null>(null)
+  const providerMap = useMemo(
+    () => ({ ...(sources?.providers ?? {}), ...(item?.providers ?? {}) }),
+    [item, sources],
   )
+  const tabs = useMemo(
+    () =>
+      orderedProviders([...Object.keys(providerMap), provider]).filter(
+        (name) => !isDataProvider(name),
+      ),
+    [providerMap, provider],
+  )
+
+  // Look up the title across all sources (once) and merge every provider
+  // that carries it into the watch tabs, so the user can choose any source —
+  // including when the page was opened from a single-source card.
+  const searchedRef = useRef('')
+  useEffect(() => {
+    if (!item) return
+    const key = item.normalizedTitle ?? item.title.toLowerCase()
+    const ctrl = new AbortController()
+    if (searchedRef.current !== key) {
+      searchedRef.current = key
+      api
+        .search({ q: item.title }, ctrl.signal)
+        .then((res) => {
+          if (ctrl.signal.aborted) return
+          const match = res.results.find((r) => r.normalizedTitle === key)
+          if (match) setSources((prev) => prev ?? match)
+        })
+        .catch(() => {
+          // Search failed — tabs fall back to the saved providers.
+        })
+    }
+    if (!isDataProvider(provider)) return () => ctrl.abort()
+    // Data provider: no playback here — jump to the first streaming source.
+    const first = orderedProviders(Object.keys(providerMap)).find(
+      (n) => !isDataProvider(n) && providerMap[n],
+    )
+    if (!first) return () => ctrl.abort()
+    const target = providerMap[first]
+    const merged: UnifiedResult = { ...item, providers: providerMap }
+    saveAnimeMeta(first, target.id, merged)
+    navigate(`/anime/${encodeURIComponent(first)}/${encodeURIComponent(target.id)}`, {
+      state: { item: merged },
+      replace: true,
+    })
+    return () => ctrl.abort()
+  }, [item, provider, providerMap, navigate])
 
   const [episodes, setEpisodes] = useState<Episode[]>([])
   const [loading, setLoading] = useState(true)
@@ -368,11 +416,13 @@ export function AnimeDetail() {
 
   const switchProvider = (next: string) => {
     if (next === provider || !item) return
-    const target = item.providers[next]
+    const target = providerMap[next]
     if (!target) return
-    saveAnimeMeta(next, target.id, item)
+    // Carry the merged providers along so the target page keeps every source tab.
+    const merged: UnifiedResult = { ...item, providers: providerMap }
+    saveAnimeMeta(next, target.id, merged)
     navigate(`/anime/${encodeURIComponent(next)}/${encodeURIComponent(target.id)}`, {
-      state: { item },
+      state: { item: merged },
     })
   }
 
@@ -573,7 +623,7 @@ export function AnimeDetail() {
                           type="button"
                           role="tab"
                           aria-selected={active}
-                          disabled={!item?.providers[name] && !active}
+                          disabled={!providerMap[name] && !active}
                           onClick={() => switchProvider(name)}
                           className={cx(
                             'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-95 disabled:opacity-40',

@@ -8,6 +8,14 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 // anilist is metadata-only (catalog/search/posters), so it sorts last for playback.
 export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist', 'jikan']
 
+// Metadata-only providers: search/catalog/episode data, never playable servers.
+// They must not be offered as watch sources.
+export const DATA_PROVIDERS = ['anilist', 'jikan']
+
+export function isDataProvider(name: string): boolean {
+  return DATA_PROVIDERS.includes(name)
+}
+
 export function orderedProviders(names: Iterable<string>): string[] {
   return Array.from(new Set(names)).sort((a, b) => {
     const ia = PROVIDER_ORDER.indexOf(a)
@@ -28,32 +36,32 @@ export interface ProviderMeta {
 const PROVIDER_META: Record<string, ProviderMeta> = {
   aniwatch: {
     label: 'Aniwatch',
-    dot: 'bg-mist-300',
+    dot: 'bg-sky-400',
     chip: 'bg-white/10 text-mist-200 ring-white/20',
   },
   aniyan: {
     label: 'Aniyan',
-    dot: 'bg-white',
+    dot: 'bg-amber-300',
     chip: 'bg-white/15 text-white ring-white/25',
   },
   miruro: {
     label: 'Miruro',
-    dot: 'bg-mist-400',
+    dot: 'bg-fuchsia-400',
     chip: 'bg-white/[0.07] text-mist-300 ring-white/15',
   },
   reanime: {
     label: 'Reanime',
-    dot: 'bg-mist-500',
+    dot: 'bg-rose-400',
     chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },
   anilist: {
     label: 'AniList',
-    dot: 'bg-mist-200',
+    dot: 'bg-blue-400',
     chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },
   jikan: {
     label: 'MyAnimeList',
-    dot: 'bg-mist-200',
+    dot: 'bg-indigo-400',
     chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },
 }
@@ -68,12 +76,16 @@ export function providerMeta(name: string): ProviderMeta {
   )
 }
 
-// primaryProvider picks the provider a card opens by default.
+// primaryProvider picks the provider a card opens by default — always a
+// streaming provider when one carries the title; data providers are a last
+// resort (the detail page then re-resolves to a streaming source).
 export function primaryProvider(
   item: UnifiedResult,
 ): { provider: string; result: SearchResult } | null {
   const names = orderedProviders(Object.keys(item.providers))
-  const provider = names.find((n) => item.providers[n])
+  const provider =
+    names.find((n) => !isDataProvider(n) && item.providers[n]) ??
+    names.find((n) => item.providers[n])
   if (!provider) return null
   return { provider, result: item.providers[provider] }
 }

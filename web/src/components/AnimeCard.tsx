@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { Film, Play } from 'lucide-react'
 import type { UnifiedResult } from '../lib/types'
 import { saveAnimeMeta } from '../lib/storage'
-import { cx, formatStatus, orderedProviders, primaryProvider, providerMeta } from '../lib/utils'
+import { cx, formatStatus, isDataProvider, orderedProviders, primaryProvider, providerMeta } from '../lib/utils'
 import { Badge } from './ui'
 
 export function Poster({
@@ -57,7 +57,11 @@ export function Poster({
 export function AnimeCard({ item }: { item: UnifiedResult }) {
   const target = primaryProvider(item)
   if (!target) return null
-  const providers = orderedProviders(Object.keys(item.providers))
+  // anilist/jikan are data-only — never list them as watch sources unless
+  // they're all a card has (Discover scoped to a metadata source).
+  const all = orderedProviders(Object.keys(item.providers))
+  const streaming = all.filter((p) => !isDataProvider(p))
+  const providers = streaming.length > 0 ? streaming : all
 
   return (
     <Link

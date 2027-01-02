@@ -3,9 +3,10 @@ import { Flame } from 'lucide-react'
 import { AnimeRow, RowHeading } from '../components/AnimeRow'
 import { SourcePicker } from '../components/SourcePicker'
 import { loadSource, type CatalogSource } from '../lib/storage'
+import { CATALOG_SECTIONS } from '../lib/sections'
 
-// Discover is the trending hub: every catalog row in one page, fed by the
-// viewer's chosen metadata source (unified, AniList, or MyAnimeList).
+// Discover is the hub: one row per catalog section, each linking to its own
+// page under /discover/:slug. Fed by the viewer's chosen metadata source.
 export function Discover() {
   const [source, setSource] = useState<CatalogSource>(loadSource())
   const providers = source || undefined
@@ -22,12 +23,16 @@ export function Discover() {
         What everyone is watching right now, and every new episode as it drops.
       </p>
 
-      <AnimeRow title="Trending now" section="trending" id="trending" providers={providers} />
-      <AnimeRow title="Latest episodes" section="latest" id="latest" providers={providers} />
-      <AnimeRow title="New releases" section="new" id="new" providers={providers} />
-      <AnimeRow title="Most popular" section="popular" id="popular" providers={providers} />
-      <AnimeRow title="Upcoming" section="upcoming" id="upcoming" providers={providers} />
-      <AnimeRow title="Top rated" section="top" id="top" providers={providers} />
+      {CATALOG_SECTIONS.map((s) => (
+        <AnimeRow
+          key={s.slug}
+          title={s.title}
+          section={s.slug}
+          id={s.slug}
+          providers={providers}
+          viewAllTo={'/discover/' + s.slug}
+        />
+      ))}
     </div>
   )
 }

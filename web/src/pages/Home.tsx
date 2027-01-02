@@ -2,6 +2,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Flame, Play, Search, X } from 'lucide-react'
 import { AnimeRow, CatalogRow, RowHeading } from '../components/AnimeRow'
+import {
+  Carousel,
+  CarouselContent,
+  CarouselItem,
+  CarouselNext,
+  CarouselPrevious,
+} from '../components/carousel'
 import { Poster } from '../components/AnimeCard'
 import { SourcePicker } from '../components/SourcePicker'
 import { buttonVariants, Skeleton } from '../components/ui'
@@ -22,6 +29,7 @@ import {
   cx,
   errorSummary,
   formatStatus,
+  isDataProvider,
   orderedProviders,
   plainText,
   primaryProvider,
@@ -163,7 +171,9 @@ function Hero({ state }: { state: CatalogState }) {
                 </Link>
                 <span className="flex flex-wrap items-center gap-2 text-xs text-mist-400">
                   Available on
-                  {orderedProviders(Object.keys(hero.providers)).map((p) => (
+                  {orderedProviders(Object.keys(hero.providers))
+                    .filter((p) => !isDataProvider(p))
+                    .map((p) => (
                     <span key={p} className="inline-flex items-center gap-1.5 text-mist-200">
                       <span className={cx('h-1.5 w-1.5 rounded-full', providerMeta(p).dot)} />
                       {providerMeta(p).label}
@@ -290,14 +300,15 @@ function ContinueRow() {
   return (
     <section>
       <RowHeading title="Continue watching" />
-      <div className="no-scrollbar -mx-4 flex gap-4 overflow-x-auto px-4 pb-2 md:-mx-8 md:px-8">
+      <Carousel>
+      <CarouselContent viewportClassName="-mx-4 px-4 pb-2 md:-mx-8 md:px-8">
         {history.map((entry) => {
           const pct =
             entry.duration > 0 ? Math.min(100, Math.round((entry.progress / entry.duration) * 100)) : 0
           return (
-            <div
+            <CarouselItem
               key={`${entry.provider}:${entry.animeId}`}
-              className="relative w-[260px] shrink-0 sm:w-[300px]"
+              className="relative w-[260px] sm:w-[300px]"
             >
               <Link
                 to={`/watch/${encodeURIComponent(entry.provider)}/${encodeURIComponent(entry.animeId)}/${encodeURIComponent(entry.episodeId)}`}
@@ -337,10 +348,13 @@ function ContinueRow() {
               >
                 <X className="h-3.5 w-3.5" />
               </button>
-            </div>
+            </CarouselItem>
           )
         })}
-      </div>
+      </CarouselContent>
+      <CarouselPrevious className="absolute -left-2 top-1/2 z-10 -translate-y-1/2" />
+      <CarouselNext className="absolute -right-2 top-1/2 z-10 -translate-y-1/2" />
+      </Carousel>
     </section>
   )
 }

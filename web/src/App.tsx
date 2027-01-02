@@ -7,6 +7,7 @@ import { Spinner } from './components/ui'
 // Watch pulls in hls.js, so keep it out of the home/search bundle.
 const SearchPage = lazy(() => import('./pages/Search').then((m) => ({ default: m.SearchPage })))
 const Discover = lazy(() => import('./pages/Discover').then((m) => ({ default: m.Discover })))
+const Section = lazy(() => import('./pages/Section').then((m) => ({ default: m.Section })))
 const AnimeDetail = lazy(() =>
   import('./pages/AnimeDetail').then((m) => ({ default: m.AnimeDetail })),
 )
@@ -39,6 +40,14 @@ export default function App() {
           element={
             <Suspense fallback={<PageFallback />}>
               <Discover />
+            </Suspense>
+          }
+        />
+        <Route
+          path="discover/:slug"
+          element={
+            <Suspense fallback={<PageFallback />}>
+              <Section />
             </Suspense>
           }
         />

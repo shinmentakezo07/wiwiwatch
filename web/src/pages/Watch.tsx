@@ -27,7 +27,7 @@ import {
   userReady,
 } from '../lib/storage'
 import type { Episode, Server, UnifiedResult } from '../lib/types'
-import { cx, providerMeta } from '../lib/utils'
+import { cx, isDataProvider, providerMeta } from '../lib/utils'
 
 interface WatchState {
   item?: UnifiedResult
@@ -52,6 +52,14 @@ export function Watch() {
   )
   const slug = item?.providers[provider]?.slug
 
+  // Metadata providers (anilist/jikan) can't play: bounce to the detail page,
+  // which jumps to the first streaming source carrying the title.
+  const dataOnly = isDataProvider(provider)
+  useEffect(() => {
+    if (!dataOnly) return
+    navigate(detailLink, { replace: true, state: item ? { item } : undefined })
+  }, [dataOnly, detailLink, navigate, item])
+
   /* ---------------- episodes ---------------- */
   const [episodes, setEpisodes] = useState<Episode[]>(
     () => routeState?.episodes ?? snapshot?.episodes ?? [],
@@ -64,7 +72,7 @@ export function Watch() {
   const [episodesNonce, setEpisodesNonce] = useState(0)
 
   useEffect(() => {
-    if (episodesFor === episodesKey) return
+    if (episodesFor === episodesKey || dataOnly) return
     const fromState = routeState?.episodes ?? snapshot?.episodes
     if (fromState && fromState.length > 0) {
       setEpisodes(fromState)
@@ -126,6 +134,7 @@ export function Watch() {
   const triesRef = useRef(0)
 
   useEffect(() => {
+    if (dataOnly) return
     const ctrl = new AbortController()
     setServers([])
     setServersFor('')

@@ -4,7 +4,7 @@
   --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
   --font-display: "Bricolage Grotesque", "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
 
-  /* Pure void black and white monochrome palette. */
+  /* Void black base; iris/coral/mint accent ramps carry the color life. */
   --color-ink-950: #000000;
   --color-ink-900: #050505;
   --color-ink-800: #0c0c0c;
@@ -17,20 +17,20 @@
   --color-mist-200: #e6e6e6;
   --color-mist-100: #f7f7f7;
 
-  --color-iris-200: #f2f2f2;
-  --color-iris-300: #d9d9d9;
-  --color-iris-400: #f0f0f0;
-  --color-iris-500: #ffffff;
-  --color-iris-600: #cfcfcf;
+  --color-iris-200: #bae6fd;
+  --color-iris-300: #7dd3fc;
+  --color-iris-400: #38bdf8;
+  --color-iris-500: #0284c7;
+  --color-iris-600: #075985;
 
-  --color-coral-300: #d4d4d4;
-  --color-coral-400: #bdbdbd;
-  --color-coral-500: #a3a3a3;
-  --color-coral-600: #8a8a8a;
+  --color-coral-300: #fca5a5;
+  --color-coral-400: #f87171;
+  --color-coral-500: #ef4444;
+  --color-coral-600: #dc2626;
 
-  --color-mint-300: #d4d4d4;
-  --color-mint-400: #c2c2c2;
-  --color-mint-500: #a8a8a8;
+  --color-mint-300: #6ee7b7;
+  --color-mint-400: #34d399;
+  --color-mint-500: #10b981;
 
   /* Motion: one confident settle curve, one local replacement curve. */
   --ease-settle: cubic-bezier(0.22, 0.8, 0.2, 1);

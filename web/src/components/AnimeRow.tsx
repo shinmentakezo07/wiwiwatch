@@ -1,10 +1,17 @@
-import { useRef } from 'react'
-import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { ArrowRight, Loader2 } from 'lucide-react'
 import type { CatalogState } from '../lib/useCatalog'
 import { useCatalogSection } from '../lib/useCatalog'
 import { cx, errorSummary } from '../lib/utils'
 import { AnimeCard, CardSkeleton } from './AnimeCard'
 import { Button, ErrorNote } from './ui'
+import {
+  Carousel,
+  CarouselContent,
+  CarouselItem,
+  CarouselNext,
+  CarouselPrevious,
+} from './carousel'
 
 export function RowHeading({
   title,
@@ -16,7 +23,7 @@ export function RowHeading({
   return (
     <div className="mb-4 flex items-end justify-between gap-4">
       <div className="flex items-center gap-3">
-        <span className="h-5 w-1 rounded-full bg-white" />
+        <span className="h-5 w-1 rounded-full bg-iris-400" />
         <h2 className="font-display text-xl font-bold uppercase tracking-[0.08em] text-white sm:text-2xl">
           {title}
         </h2>
@@ -30,19 +37,14 @@ export function CatalogRow({
   title,
   state,
   id,
+  viewAllTo,
 }: {
   title: string
   state: CatalogState
   id?: string
+  viewAllTo?: string
 }) {
-  const scroller = useRef<HTMLDivElement>(null)
   const { items, loading, loadingMore, hasMore, errors, error, loadMore, reload } = state
-
-  const scrollBy = (dir: 1 | -1) => {
-    const el = scroller.current
-    if (!el) return
-    el.scrollBy({ left: dir * Math.max(el.clientWidth * 0.8, 300), behavior: 'smooth' })
-  }
 
   const allFailed = !loading && items.length === 0 && !!errors && Object.keys(errors).length > 0
   const partialErrors = items.length > 0 && errors && Object.keys(errors).length > 0
@@ -53,27 +55,20 @@ export function CatalogRow({
         title={title}
         action={
           <div className="flex items-center gap-1.5">
+            {viewAllTo && (
+              <Link
+                to={viewAllTo}
+                className="inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium text-mist-300 transition hover:bg-white/[0.06] hover:text-white"
+              >
+                View all
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            )}
             {hasMore && (
               <Button size="sm" variant="ghost" onClick={loadMore} loading={loadingMore}>
                 {loadingMore ? 'Loading' : 'Load more'}
               </Button>
             )}
-            <button
-              type="button"
-              aria-label="Scroll left"
-              onClick={() => scrollBy(-1)}
-              className="hidden h-10 w-10 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white md:flex"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="Scroll right"
-              onClick={() => scrollBy(1)}
-              className="hidden h-10 w-10 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white md:flex"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
           </div>
         }
       />
@@ -97,25 +92,26 @@ export function CatalogRow({
         </p>
       ) : (
         <>
-          <div
-            ref={scroller}
-            className="no-scrollbar -mx-4 flex snap-x gap-4 overflow-x-auto scroll-px-4 px-4 pb-2 md:-mx-8 md:scroll-px-8 md:px-8"
-          >
-            {items.map((item, i) => (
-              <div
-                key={item.normalizedTitle || item.title}
-                className="w-[150px] shrink-0 animate-fade-up snap-start sm:w-[170px] md:w-[185px]"
-                style={{ animationDelay: `${Math.min(i, 9) * 45}ms` }}
-              >
-                <AnimeCard item={item} />
-              </div>
-            ))}
-            {loadingMore && (
-              <div className="flex w-[150px] shrink-0 items-center justify-center sm:w-[170px]">
-                <Loader2 className="h-6 w-6 animate-spin text-iris-300" />
-              </div>
-            )}
-          </div>
+          <Carousel>
+            <CarouselContent viewportClassName="-mx-4 px-4 pb-2 md:-mx-8 md:px-8">
+              {items.map((item, i) => (
+                <CarouselItem
+                  key={item.normalizedTitle || item.title}
+                  className="w-[150px] animate-fade-up sm:w-[170px] md:w-[185px]"
+                  style={{ animationDelay: `${Math.min(i, 9) * 45}ms` }}
+                >
+                  <AnimeCard item={item} />
+                </CarouselItem>
+              ))}
+              {loadingMore && (
+                <CarouselItem className="flex w-[150px] items-center justify-center sm:w-[170px]">
+                  <Loader2 className="h-6 w-6 animate-spin text-iris-300" />
+                </CarouselItem>
+              )}
+            </CarouselContent>
+            <CarouselPrevious className="absolute -left-2 top-1/2 z-10 -translate-y-1/2" />
+            <CarouselNext className="absolute -right-2 top-1/2 z-10 -translate-y-1/2" />
+          </Carousel>
           {partialErrors && (
             <p
               className={cx('mt-1 text-[11px] text-mist-500')}
@@ -136,12 +132,14 @@ export function AnimeRow({
   section,
   id,
   providers,
+  viewAllTo,
 }: {
   title: string
   section: string
   id?: string
   providers?: string
+  viewAllTo?: string
 }) {
   const state = useCatalogSection(section, providers)
-  return <CatalogRow title={title} state={state} id={id} />
+  return <CatalogRow title={title} state={state} id={id} viewAllTo={viewAllTo} />
 }
