@@ -12,6 +12,7 @@ Currently wired providers:
 | `aniyan`   | `/data/anime?slug=` | `/data/servers?chapter=` | HLS + iframe fallback | every server is a megaplay.buzz link, resolved by the aniwatch resolver |
 | `miruro`   | catalog v1 + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
 | `reanime`  | `/watch/{slug}/__data.json` | `/api/flix/{anilistId}/{ep}?mal=` | iframe embed | flixcloud.cc embeds (Cloudflare + WASM-encrypted HLS) |
+| `anilist`  | AniList GraphQL (`graphql.anilist.co`) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
 
 ## Run
 
@@ -112,7 +113,8 @@ passes it through. Under the hood:
 | `aniyan` | anime slug (e.g. `naruto-eybxz`) | chapter id (e.g. `16638`) | `/data/suggest?q=` |
 | `miruro` | 32-char miruro id, or numeric AniList id (auto-resolved) | `"{animeId}:{episodeNumber}"` | `/api/v1/anime?q=…&limit=15&is_adult=false` (XOR+gzip) |
 | `reanime` | anime slug (e.g. `black-clover-a3mdqg`) | `"{slug}:{episodeNumber}"` | `/search/__data.json?q=` (SvelteKit devalue) |
-
+| `anilist` | numeric AniList id (e.g. `20`) | episode number (`"1"`…) | GraphQL `Page.media(search:…)` |
+ 
 ## Provider notes
 
 ### aniwatch
@@ -241,6 +243,32 @@ Captured in `reanime.cz.har` and re-verified live:
   challenge and encrypts its HLS manifest with rotating WASM-derived AES keys,
   so direct extraction is not implemented — playback uses the iframe.
 
+### anilist
+
+Metadata-only provider over the AniList GraphQL API
+(`https://graphql.anilist.co`, override with `ANILIST_BASE`). It supplies
+search, catalog rows and episode lists, but no playable streams — "Playback"
+stays with the streaming providers.
+
+- **Catalog:** `Page.media(type: ANIME, sort:, status:)` mapped from the gateway
+  sections: `top` → `SCORE_DESC`, `popular` → `POPULARITY_DESC`, `latest` →
+  `SCORE_DESC` + `RELEASING`, `new` → `START_DATE_DESC` + `RELEASING`,
+  `upcoming` → `POPULARITY_DESC` + `NOT_YET_RELEASED`. Unknown sections
+  (including `trending`) fall back to `top`.
+- **Search:** `Page.media(search: {q})` returning AniList-keyed IDs (e.g. `20`
+  for Naruto), romanized/English title fallback, poster, format, status, year,
+  episode count, genres and HTML-stripped description.
+- **Episodes:** requires a numeric AniList ID. Uses `streamingEpisodes` titles
+  (trimmed of the `Episode N - ` prefix) when AniList has them, otherwise
+  numbers 1..N from `episodes`. Episode IDs are the 1-based episode numbers.
+- **Servers / streams:** not supported. `servers` returns an error and `stream`
+  a `type:"error"` source pointing at a streaming provider
+  (`aniwatch`, `aniyan`, `miruro`, `reanime`).
+- **Client:** shared process-wide (`SharedClient`) with a 2-call concurrency
+  cap, query cache (500 entries / 5 min) + singleflight, and up to 2 retries on
+  HTTP 429 with an 800ms delay. Miruro's catalog/search fallback reuses the
+  same client.
+
 ## Environment
 
 | Variable | Default | Purpose |
@@ -253,6 +281,7 @@ Captured in `reanime.cz.har` and re-verified live:
 | `ANIYAN_UA` | desktop Chrome UA | User-Agent override |
 | `REANIME_BASE` | `https://reanime.cz` | Reanime origin |
 | `REANIME_UA` | desktop Chrome UA | User-Agent override |
+| `ANILIST_BASE` | `https://graphql.anilist.co` | AniList GraphQL endpoint (also used by miruro's fallback) |
 | `HLS_ALLOWED_HOSTS` | – (any host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`) |
 | `HLS_MAX_SEGMENT_BYTES` | `67108864` (64 MiB) | Cap on one HLS segment response; larger segments are refused |
 | `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second |
@@ -268,19 +297,21 @@ internal/aniwatch/          aniwatch client, embed resolvers, adapter
 internal/aniyan/            aniyan client + adapter
 internal/miruro/            miruro client (catalog v1 + legacy), adapter
 internal/reanime/           reanime client (devalue __data.json + flix), adapter
+internal/anilist/           AniList GraphQL client + metadata-only adapter (shared with miruro fallback)
 internal/cache/               generic bounded TTL cache (search pages, episode lists, fallback servers)
 internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting
 internal/hls/               playlist rewriter (carries Referer/Origin)
-internal/api/               gateway routes, HLS proxy, embedded SPA (web/dist)
+internal/api/               gateway routes, HLS proxy, embedded SPA (internal/api/web/dist, built from web/)
 web/                        Vite + React + TypeScript + Tailwind v4 frontend
 ```
 
 ## Known limitations
 
-- `/api/hls` is an open proxy — add a host allowlist before public exposure.
+- `/api/hls` is an open proxy unless `HLS_ALLOWED_HOSTS` is set — set a host
+  allowlist before public exposure.
 - Miruro live API is Cloudflare-blocked from this environment; logic is
-  covered by unit tests + HAR fixtures, CDN playback verified directly.
+  covered by unit tests with inline fixtures, CDN playback verified directly.
 - Miruro's provider config (`proxy.rotate`, `hls.segments.origin`,
   `hls.query`) is partially implemented: `hls.query` params (the `bee`
   provider's `skip` token) are parsed from play responses, remembered per
