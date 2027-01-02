@@ -43,6 +43,7 @@
   --animate-dot-progress: dot-progress 9s linear both;
   --animate-pop: pop 0.28s var(--ease-settle) backwards;
   --animate-shimmer: shimmer 1.7s linear infinite;
+  --animate-eq: eq 0.9s ease-in-out infinite;
 
   @keyframes fade-up {
     from {
@@ -110,6 +111,16 @@
     }
     to {
       background-position: -200% 0;
+    }
+  }
+
+  @keyframes eq {
+    0%,
+    100% {
+      transform: scaleY(0.35);
+    }
+    50% {
+      transform: scaleY(1);
     }
   }
 }
