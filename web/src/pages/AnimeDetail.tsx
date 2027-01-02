@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react'
 import { Poster } from '../components/AnimeCard'
+import { RelatedTitles } from '../components/RelatedTitles'
 import { Button, ErrorNote } from '../components/ui'
 import { api } from '../lib/api'
 import {
@@ -1785,6 +1786,8 @@ export function AnimeDetail() {
             </div>
           </div>
         </section>
+
+        <RelatedTitles item={item} genres={genres} />
 
         <p className="mt-6 text-xs text-mist-500">
           Not the right title?{' '}
