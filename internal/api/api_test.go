@@ -315,6 +315,53 @@ func TestEpisodesCache(t *testing.T) {
 	}
 }
 
+func TestEpisodesEnrichedWithAniListThumbnails(t *testing.T) {
+	f := &fakeProvider{name: "fake", eps: []provider.Episode{
+		{Number: 1, ID: "1:1", Title: "Ep 1"},
+		{Number: 2, ID: "1:2", Title: "Ep 2"},
+	}}
+	al := &fakeProvider{name: "anilist",
+		page: provider.SearchPage{Results: []provider.SearchResult{{ID: "77", Title: "Cowboy Bebop"}}},
+		eps:  []provider.Episode{{Number: 1, ID: "1", Title: "Romance", Image: "https://img/e1.jpg"}},
+	}
+	s := &server{
+		providers:    map[string]provider.Provider{"fake": f, "anilist": al},
+		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
+		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
+	}
+	get := func(title string) []provider.Episode {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/fake/episodes/9?title="+title, nil)
+		req.SetPathValue("provider", "fake")
+		req.SetPathValue("id", "9")
+		s.handleEpisodes(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
+		}
+		var got struct {
+			Episodes []provider.Episode `json:"episodes"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Episodes
+	}
+	eps := get("Cowboy+Bebop")
+	if len(eps) != 2 || eps[0].Image != "https://img/e1.jpg" || eps[1].Image != "" {
+		t.Fatalf("enriched = %+v", eps)
+	}
+	// Thumbnail lookups are cached per title: repeat calls skip AniList.
+	get("Cowboy+Bebop")
+	if n := atomic.LoadInt32(&al.epsCalls); n != 1 {
+		t.Errorf("anilist Episodes called %d times, want 1", n)
+	}
+	// Unmatched title: no images, response still 200.
+	eps = get("Totally+Different")
+	if len(eps) != 2 || eps[0].Image != "" {
+		t.Fatalf("unmatched = %+v", eps)
+	}
+}
+
 func TestBadURLsRejected(t *testing.T) {
 	h := New()
 	for _, path := range []string{"/api/hls?url=javascript:alert(1)", "/api/aniwatch/stream?url=ftp://x", "/api/aniwatch/episodes/abc", "/api/aniwatch/servers/1;2", "/api/aniyan/search", "/api/reanime/search?q=", "/api/search"} {

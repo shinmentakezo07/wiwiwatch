@@ -76,11 +76,11 @@ export const api = {
   episodes: (
     provider: string,
     animeId: string,
-    opts?: { slug?: string },
+    opts?: { slug?: string; title?: string },
     signal?: AbortSignal,
   ) =>
     getJSON<EpisodesResponse>(
-      `/api/${encodeURIComponent(provider)}/episodes/${encodeURIComponent(animeId)}${query({ slug: opts?.slug })}`,
+      `/api/${encodeURIComponent(provider)}/episodes/${encodeURIComponent(animeId)}${query({ slug: opts?.slug, title: opts?.title })}`,
       signal,
     ).then((res) => ({
       ...res,
