@@ -356,11 +356,20 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]by
 	if err != nil {
 		return nil, err
 	}
+	// Header set mirrors the browser capture in miruro.to.har; Cloudflare
+	// challenges anything that doesn't look like the site's own frontend.
 	req.Header.Set("User-Agent", p.C.UserAgent)
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.8")
 	req.Header.Set("Referer", p.C.Base+"/")
-	req.Header.Set("Origin", p.C.Base)
+	req.Header.Set("sec-ch-ua", `"Brave";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`)
+	req.Header.Set("sec-ch-ua-mobile", "?0")
+	req.Header.Set("sec-ch-ua-platform", `"Windows"`)
+	req.Header.Set("sec-fetch-dest", "empty")
+	req.Header.Set("sec-fetch-mode", "cors")
+	req.Header.Set("sec-fetch-site", "same-origin")
+	req.Header.Set("sec-gpc", "1")
+	req.Header.Set("priority", "u=1, i")
 	if p.C.Cookie != "" {
 		req.Header.Set("Cookie", p.C.Cookie)
 	}
