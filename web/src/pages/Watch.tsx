@@ -24,6 +24,7 @@ import {
   saveProgress,
   saveWatchSnapshot,
   upsertHistory,
+  userReady,
 } from '../lib/storage'
 import type { Episode, Server, UnifiedResult } from '../lib/types'
 import { cx, providerMeta } from '../lib/utils'
@@ -197,11 +198,27 @@ export function Watch() {
     key: snapshotKey,
     time: getProgress(provider, episodeId)?.time ?? 0,
   }))
+  const [userTick, setUserTick] = useState(0)
   const storedResume = useMemo(
     () => getProgress(provider, episodeId)?.time ?? 0,
-    [provider, episodeId],
+    // userTick re-reads server-side progress once hydration lands.
+    [provider, episodeId, userTick],
   )
   const resumeAt = resume.key === snapshotKey ? resume.time : storedResume
+
+  // Progress/autoplay live server-side; re-read when the first fetch settles
+  // so a hard load still resumes and honors the saved toggle.
+  useEffect(() => {
+    userReady().then(() => {
+      setUserTick((t) => t + 1)
+      setAutoplayNext(loadAutoplayNext())
+      setResume((r) =>
+        r.key === snapshotKey && r.time === 0
+          ? { key: snapshotKey, time: getProgress(provider, episodeId)?.time ?? 0 }
+          : r,
+      )
+    })
+  }, [snapshotKey, provider, episodeId])
 
   const itemRef = useRef(item)
   itemRef.current = item
@@ -266,7 +283,7 @@ export function Watch() {
       if (p && p.time > 5 && (p.duration === 0 || p.time < p.duration - 5)) set.add(ep.id)
     }
     return set
-  }, [episodes, episodesFor, episodesKey, provider, episodeId])
+  }, [episodes, episodesFor, episodesKey, provider, episodeId, userTick])
 
   // Only render a window of the episode list around the current episode;
   // long-running shows have 1000+ episodes and don't belong in the DOM at once.

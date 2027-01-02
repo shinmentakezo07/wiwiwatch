@@ -473,3 +473,88 @@ func TestClientIPTrustProxy(t *testing.T) {
 		t.Errorf("trusted clientIP = %q, want the leftmost X-Forwarded-For entry", got)
 	}
 }
+
+func TestWarmCatalogsPopulatesCache(t *testing.T) {
+	f := &fakeProvider{
+		name: "fake",
+		page: provider.SearchPage{Results: []provider.SearchResult{{ID: "1", Title: "A"}}},
+	}
+	s := &server{
+		providers:    map[string]provider.Provider{"fake": f},
+		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
+		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
+	}
+	opts := url.Values{"page": {"1"}, "per_page": {"18"}}
+	s.warmCatalogs(context.Background())
+	if n := atomic.LoadInt32(&f.calls); n != int32(len(catalogSections)) {
+		t.Fatalf("catalog calls = %d, want %d", n, len(catalogSections))
+	}
+	for _, sec := range catalogSections {
+		if _, ok := s.searchCache.Get(catalogCacheKey("fake", sec, opts)); !ok {
+			t.Errorf("section %q not cached", sec)
+		}
+	}
+	pg, err := s.cachedCatalog(context.Background(), "fake", f, "trending", opts)
+	if err != nil || len(pg.Results) != 1 {
+		t.Fatalf("cachedCatalog = %+v, %v", pg, err)
+	}
+	if n := atomic.LoadInt32(&f.calls); n != int32(len(catalogSections)) {
+		t.Errorf("provider called again after warmup: %d", n)
+	}
+}
+
+func TestUserStateRoundTrip(t *testing.T) {
+	h := New()
+	// First GET assigns the anonymous cookie and returns empty state.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status=%d", rec.Code)
+	}
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "kaze_uid" {
+			cookie = c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("no kaze_uid cookie set")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/user", strings.NewReader(`{
+		"history":[{"provider":"aniwatch","animeId":"1","title":"T","episodeId":"2","episodeNumber":3,"progress":5,"duration":10,"updatedAt":1}],
+		"progress":{"aniwatch":{"2":[5,10]}},
+		"autoplay":false,
+		"recents":["one piece"]
+	}`))
+	req.Header.Set("Cookie", "kaze_uid="+cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post status=%d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/user", nil)
+	req.Header.Set("Cookie", "kaze_uid="+cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	for _, want := range []string{`"animeId":"1"`, `"2":[5,10]`, `"autoplay":false`, `"one piece"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("state missing %s: %s", want, body)
+		}
+	}
+
+	// DELETE clears everything.
+	req = httptest.NewRequest(http.MethodDelete, "/api/user", nil)
+	req.Header.Set("Cookie", "kaze_uid="+cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodGet, "/api/user", nil)
+	req.Header.Set("Cookie", "kaze_uid="+cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if body = rec.Body.String(); strings.Contains(body, "one piece") || strings.Contains(body, `"2":[5,10]`) {
+		t.Errorf("state not cleared: %s", body)
+	}
+}

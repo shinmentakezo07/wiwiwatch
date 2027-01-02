@@ -4,32 +4,12 @@ import { Search as SearchIcon } from 'lucide-react'
 import { AnimeCard } from '../components/AnimeCard'
 import { Button, ErrorNote, Skeleton } from '../components/ui'
 import { api } from '../lib/api'
+import { loadRecents, rememberSearch, userReady } from '../lib/storage'
 import type { ProviderInfo, UnifiedResult } from '../lib/types'
 import { cx, errorSummary, providerMeta } from '../lib/utils'
 
 const PER_PAGE = 24
 const SUGGESTIONS = ['one piece', 'jujutsu kaisen', 'attack on titan', 'naruto', 'bleach', 'solo leveling']
-const RECENTS_KEY = 'kaze.recentSearches.v1'
-
-function loadRecents(): string[] {
-  try {
-    const raw = localStorage.getItem(RECENTS_KEY)
-    const list = raw ? (JSON.parse(raw) as unknown) : []
-    return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string').slice(0, 6) : []
-  } catch {
-    return []
-  }
-}
-
-function rememberSearch(q: string): string[] {
-  const next = [q, ...loadRecents().filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 6)
-  try {
-    localStorage.setItem(RECENTS_KEY, JSON.stringify(next))
-  } catch {
-    // Recents are a convenience only.
-  }
-  return next
-}
 
 export function SearchPage() {
   const [params, setParams] = useSearchParams()
@@ -47,6 +27,11 @@ export function SearchPage() {
   const [nonce, setNonce] = useState(0)
   const [recents, setRecents] = useState<string[]>(() => loadRecents())
   const seen = useRef<Set<string>>(new Set())
+
+  // Recents live server-side now; re-read once hydration lands.
+  useEffect(() => {
+    userReady().then(() => setRecents(loadRecents()))
+  }, [])
 
   useEffect(() => {
     const ctrl = new AbortController()

@@ -57,6 +57,8 @@ export interface Episode {
   id: string
   title: string
   url?: string
+  /** Optional per-episode thumbnail. Only some providers (e.g. AniList) supply this. */
+  image?: string
 }
 
 export interface Server {

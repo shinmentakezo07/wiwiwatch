@@ -24,9 +24,9 @@ import (
 	"sync"
 	"time"
 
+	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
-	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/hls"
 	"aniwatchproxy/internal/httpx"
@@ -79,6 +79,11 @@ type server struct {
 	// this server's host allowlist. Lazily initialized like hlsLimiter.
 	hlsClient     *http.Client
 	hlsClientOnce sync.Once
+
+	// Per-viewer state (history, progress, prefs) in memory, keyed by the
+	// kaze_uid cookie; see userdata.go.
+	userOnce sync.Once
+	users    *userStore
 }
 
 const (
@@ -284,6 +289,7 @@ func New() http.Handler {
 		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
 		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
 	}
+	go s.warmCatalogsLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
@@ -301,6 +307,11 @@ func New() http.Handler {
 	mux.HandleFunc("GET /api/{provider}/stream", s.handleStream)
 
 	mux.HandleFunc("GET /api/hls", s.handleHLS)
+
+	// Per-viewer state (history/progress/prefs) lives server-side.
+	mux.HandleFunc("GET /api/user", s.handleUserGet)
+	mux.HandleFunc("POST /api/user", s.handleUserPost)
+	mux.HandleFunc("DELETE /api/user", s.handleUserDelete)
 	return withCORS(withRecover(mux))
 }
 
@@ -594,8 +605,51 @@ func buildUnified(q string, names []string, pages map[string]provider.SearchPage
 	return results
 }
 
+// catalogSections are the home rows requested by the frontend
+// (web/src/pages/Home.tsx).
+var catalogSections = []string{"trending", "popular", "latest", "new", "upcoming", "top"}
+
+func catalogCacheKey(name, section string, opts url.Values) string {
+	return "catalog|" + name + "|" + strings.ToLower(section) + "|" + opts.Get("page") + "|" + opts.Get("per_page")
+}
+
+// warmCatalogs refreshes every provider's first catalog page for the home
+// rows and writes it straight into the cache, so the UI stays fast even when
+// the 10-minute TTLs roll over.
+func (s *server) warmCatalogs(ctx context.Context) {
+	// Matches the frontend's first catalog page (PER_PAGE in useCatalog.ts).
+	opts := url.Values{"page": {"1"}, "per_page": {"18"}}
+	var wg sync.WaitGroup
+	for _, name := range s.providerNames() {
+		p := s.providers[name]
+		for _, section := range catalogSections {
+			wg.Add(1)
+			go func(name string, p provider.Provider, section string) {
+				defer wg.Done()
+				page, err := p.Catalog(ctx, section, opts)
+				if err != nil {
+					return
+				}
+				s.searchPages().Put(catalogCacheKey(name, section, opts), page)
+			}(name, p, section)
+		}
+	}
+	wg.Wait()
+}
+
+// warmCatalogsLoop pre-fills the catalog caches on startup and refreshes them
+// every 5 minutes (half the cache TTL).
+func (s *server) warmCatalogsLoop() {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		s.warmCatalogs(ctx)
+		cancel()
+		time.Sleep(5 * time.Minute)
+	}
+}
+
 func (s *server) cachedCatalog(ctx context.Context, name string, p provider.Provider, section string, opts url.Values) (provider.SearchPage, error) {
-	key := "catalog|" + name + "|" + strings.ToLower(section) + "|" + opts.Get("page") + "|" + opts.Get("per_page")
+	key := catalogCacheKey(name, section, opts)
 	if page, ok := s.searchPages().Get(key); ok {
 		return page, nil
 	}
@@ -873,11 +927,14 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "segment exceeds size cap")
 		return
 	}
-	for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "Cache-Control"} {
+	// Never pass upstream Cache-Control through: letting the browser disk-cache
+	// video segments is exactly the "storage" we don't want it to consume.
+	for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "Content-Range"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
 	if n, err := io.Copy(w, io.LimitReader(resp.Body, segCap)); err != nil {
 		log.Printf("hls: segment copy from %s: %v", u.Host, err)
