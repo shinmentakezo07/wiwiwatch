@@ -23,15 +23,30 @@ type ProgressStore = Record<string, Record<string, [number, number]>>
 
 export type CatalogSource = '' | 'anilist' | 'jikan'
 
+export interface WatchlistEntry {
+  provider: string
+  animeId: string
+  title: string
+  image?: string
+}
+
 interface UserState {
   history: HistoryEntry[]
   progress: ProgressStore
+  watchlist: WatchlistEntry[]
   autoplay: boolean
   recents: string[]
   source: CatalogSource
 }
 
-const state: UserState = { history: [], progress: {}, autoplay: true, recents: [], source: '' }
+const state: UserState = {
+  history: [],
+  progress: {},
+  watchlist: [],
+  autoplay: true,
+  recents: [],
+  source: '',
+}
 
 let hydrated = false
 const ready: Promise<void> = fetch('/api/user')
@@ -40,6 +55,7 @@ const ready: Promise<void> = fetch('/api/user')
     if (!u) return
     if (Array.isArray(u.history)) state.history = u.history
     if (u.progress && typeof u.progress === 'object') state.progress = u.progress
+    if (Array.isArray(u.watchlist)) state.watchlist = u.watchlist
     if (typeof u.autoplay === 'boolean') state.autoplay = u.autoplay
     if (Array.isArray(u.recents)) state.recents = u.recents
     if (u.source === 'anilist' || u.source === 'jikan') state.source = u.source
@@ -61,7 +77,14 @@ export function isUserReady(): boolean {
   return hydrated
 }
 
-const dirty = { history: false, progress: false, autoplay: false, recents: false, source: false }
+const dirty = {
+  history: false,
+  progress: false,
+  watchlist: false,
+  autoplay: false,
+  recents: false,
+  source: false,
+}
 let flushTimer: ReturnType<typeof setTimeout> | undefined
 
 function scheduleFlush() {
@@ -72,7 +95,7 @@ function scheduleFlush() {
 function flush() {
   flushTimer = undefined
   const body: Record<string, unknown> = {}
-  const keys = ['history', 'progress', 'autoplay', 'recents', 'source'] as const
+  const keys = ['history', 'progress', 'watchlist', 'autoplay', 'recents', 'source'] as const
   for (const k of keys) {
     if (dirty[k]) {
       dirty[k] = false
@@ -120,12 +143,28 @@ export function getProgress(
   return p ? { time: p[0], duration: p[1] } : null
 }
 
+// A manually marked "watched" episode is stored as [1, 1]: 100% complete, but
+// time <= 5s so Watch/Player never seeks to the end on playback. The sidebar
+// progress map ignores <=5s entries, so expose the marker as a completed
+// position there — both consumers only use it for percentage display.
+const WATCHED_MARK: [number, number] = [1, 1]
+
+function isWatchedMark(p: { time: number; duration: number }): boolean {
+  return p.time === WATCHED_MARK[0] && p.duration === WATCHED_MARK[1]
+}
+
 // loadProgressMap reads every stored episode position for one provider in a
 // single pass so pages with 1000+ episodes don't loop storage per episode.
 export function loadProgressMap(provider: string): Map<string, { time: number; duration: number }> {
   const map = new Map<string, { time: number; duration: number }>()
   const by = state.progress[provider]
-  if (by) for (const id in by) map.set(id, { time: by[id][0], duration: by[id][1] })
+  if (by) {
+    for (const id in by) {
+      const time = by[id][0]
+      const duration = by[id][1]
+      map.set(id, isWatchedMark({ time, duration }) ? { time: 6, duration: 6 } : { time, duration })
+    }
+  }
   return map
 }
 
@@ -136,6 +175,18 @@ export function saveProgress(
   duration: number,
 ): void {
   ;(state.progress[provider] ??= {})[episodeId] = [time, duration]
+  dirty.progress = true
+  scheduleFlush()
+}
+
+export function markWatched(provider: string, episodeId: string): void {
+  saveProgress(provider, episodeId, WATCHED_MARK[0], WATCHED_MARK[1])
+}
+
+export function clearProgress(provider: string, episodeId: string): void {
+  const by = state.progress[provider]
+  if (!by || !(episodeId in by)) return
+  delete by[episodeId]
   dirty.progress = true
   scheduleFlush()
 }
@@ -172,6 +223,36 @@ export function rememberSearch(q: string): string[] {
   dirty.recents = true
   scheduleFlush()
   return [...state.recents]
+}
+
+export function loadWatchlist(): WatchlistEntry[] {
+  return [...state.watchlist]
+}
+
+export function inWatchlist(provider: string, animeId: string): boolean {
+  return state.watchlist.some((w) => w.provider === provider && w.animeId === animeId)
+}
+
+// toggleWatchlist adds (newest first, deduped by provider+animeId, capped at
+// 100) or removes an entry, returning true when it is now in the list.
+export function toggleWatchlist(entry: WatchlistEntry): boolean {
+  const exists = inWatchlist(entry.provider, entry.animeId)
+  if (exists) {
+    state.watchlist = state.watchlist.filter(
+      (w) => !(w.provider === entry.provider && w.animeId === entry.animeId),
+    )
+  } else {
+    const clean: WatchlistEntry = {
+      provider: entry.provider,
+      animeId: entry.animeId,
+      title: entry.title,
+    }
+    if (entry.image) clean.image = entry.image
+    state.watchlist = [clean, ...state.watchlist].slice(0, 100)
+  }
+  dirty.watchlist = true
+  scheduleFlush()
+  return !exists
 }
 
 function read<T>(storage: Storage, key: string, fallback: T): T {
