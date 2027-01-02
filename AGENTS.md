@@ -63,7 +63,7 @@ internal/httpx/       pooled transport + per-host token-bucket Limiter (UPSTREAM
 internal/hls/         m3u8 playlist rewriter + proxy URL builder
 internal/titlematch/  Norm / Score / PrefixScore / Rank
 web/                  Vite + React + TS SPA; builds into internal/api/web/dist
-web/src/pages/        Home, Search, Discover, AnimeDetail, Watch, NotFound
+web/src/pages/        Home, Search, Discover, Section, AnimeDetail, Watch, NotFound
 web/src/components/   Layout, Player (hls.js/iframe/mp4), AnimeCard, AnimeRow, SourcePicker, ui primitives
 web/src/lib/          api.ts, useCatalog.ts, storage.ts, types.ts, utils.ts
 ```
