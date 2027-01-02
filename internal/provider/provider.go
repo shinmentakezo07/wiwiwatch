@@ -155,8 +155,12 @@ type SearchPage struct {
 	NextCursor string         `json:"nextCursor,omitempty"`
 }
 
+// maxPage caps page numbers so (page-1)*perPage can never overflow and
+// upstreams never receive absurd page values.
+const maxPage = 10000
+
 // PageOpts reads page/per_page from opts. Defaults: page 1, per_page 12;
-// per_page is clamped to [1, maxPerPage].
+// page is clamped to [1, maxPage] and per_page to [1, maxPerPage].
 func PageOpts(opts url.Values, maxPerPage int) (page, perPage int) {
 	page, perPage = 1, 12
 	if opts == nil {
@@ -164,6 +168,9 @@ func PageOpts(opts url.Values, maxPerPage int) (page, perPage int) {
 	}
 	if v := opts.Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > maxPage {
+				n = maxPage
+			}
 			page = n
 		}
 	}
@@ -189,17 +196,27 @@ func Paginate(all []SearchResult, page, perPage, total int) SearchPage {
 	if total < len(all) {
 		total = len(all)
 	}
-	start := (page - 1) * perPage
+	// Guard against (page-1)*perPage and start+perPage overflowing on huge
+	// page/perPage values: anything past the end is simply an empty page.
+	start := len(all)
+	if page == 1 {
+		start = 0
+	} else if page-1 <= len(all)/perPage {
+		start = (page - 1) * perPage
+	}
 	if start > len(all) {
 		start = len(all)
 	}
 	end := start + perPage
-	if end > len(all) {
+	if end < start || end > len(all) {
 		end = len(all)
 	}
 	results := make([]SearchResult, end-start)
 	copy(results, all[start:end])
-	totalPages := (len(all) + perPage - 1) / perPage
+	totalPages := 0
+	if len(all) > 0 {
+		totalPages = (len(all)-1)/perPage + 1
+	}
 	return SearchPage{
 		Results:    results,
 		Page:       page,

@@ -2,9 +2,11 @@ package jikan
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -177,6 +179,59 @@ func TestEpisodes(t *testing.T) {
 	}
 	if _, err := p.Episodes(context.Background(), "abc", nil); err == nil {
 		t.Error("bad id accepted")
+	}
+}
+
+func TestEpisodesPaginatesAllPages(t *testing.T) {
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/anime/21/episodes" {
+			http.NotFound(w, r)
+			return
+		}
+		pages = append(pages, r.URL.RawQuery)
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			_, _ = w.Write([]byte(`{"pagination":{"last_visible_page":2,"has_next_page":true},"data":[
+				{"mal_id":1,"title":"Ep 1"},{"mal_id":2,"title":""}]}`))
+		case "2":
+			_, _ = w.Write([]byte(`{"pagination":{"last_visible_page":2,"has_next_page":false},"data":[
+				{"mal_id":0,"title":"Ep 3"}]}`))
+		default:
+			http.Error(w, "unexpected page", 400)
+		}
+	}))
+	defer srv.Close()
+
+	eps, err := newTestProvider(srv).Episodes(context.Background(), "21", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pages) != 2 {
+		t.Fatalf("page requests = %v, want 2", pages)
+	}
+	if len(eps) != 3 || eps[0].Title != "Ep 1" || eps[1].Title != "Episode 2" || eps[2].Title != "Ep 3" || eps[2].Number != 3 {
+		t.Errorf("eps = %+v", eps)
+	}
+}
+
+func TestEpisodesPageCap(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&hits, 1)
+		_, _ = fmt.Fprintf(w, `{"pagination":{"last_visible_page":999,"has_next_page":true},"data":[{"mal_id":%d,"title":"Ep"}]}`, n)
+	}))
+	defer srv.Close()
+
+	eps, err := newTestProvider(srv).Episodes(context.Background(), "999", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int(atomic.LoadInt32(&hits)); got != maxEpisodePages {
+		t.Errorf("hits = %d, want cap %d", got, maxEpisodePages)
+	}
+	if len(eps) != maxEpisodePages {
+		t.Errorf("eps = %d, want %d", len(eps), maxEpisodePages)
 	}
 }
 

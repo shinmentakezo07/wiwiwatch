@@ -19,6 +19,7 @@ import (
 
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/httpx"
+	"aniwatchproxy/internal/provider"
 )
 
 const DefaultBase = "https://graphql.anilist.co"
@@ -107,7 +108,7 @@ func (c *Client) fetch(ctx context.Context, payload []byte) (json.RawMessage, er
 			}
 		}
 		if status != http.StatusOK {
-			return nil, fmt.Errorf("anilist: HTTP %d: %s", status, providerUpstreamError(header.Get("Content-Type"), body))
+			return nil, fmt.Errorf("anilist: %s", provider.UpstreamError(status, header.Get("Content-Type"), body))
 		}
 
 		var envelope struct {
@@ -159,13 +160,4 @@ func (c *Client) post(ctx context.Context, payload []byte) (int, http.Header, []
 		return 0, nil, nil, err
 	}
 	return resp.StatusCode, resp.Header, body, nil
-}
-
-func providerUpstreamError(contentType string, body []byte) string {
-	ct := strings.ToLower(contentType)
-	text := strings.ToLower(string(body))
-	if strings.Contains(ct, "text/html") || strings.Contains(text, "<!doctype") || strings.Contains(text, "<html") {
-		return "HTML response instead of data"
-	}
-	return strings.Join(strings.Fields(string(body)), " ")
 }

@@ -95,6 +95,7 @@ type Provider struct {
 	breakerMu       sync.Mutex
 	consecutive403s int
 	deadUntil       time.Time
+	probing         bool // half-open probe in flight after cooldown
 
 	aw fallbackProvider
 	an fallbackProvider
@@ -332,11 +333,23 @@ func rawCover(raw json.RawMessage) string {
 // unreachable; it never propagates to callers (each entry point falls back).
 var errOriginDead = errors.New("miruro: origin marked unreachable (circuit breaker)")
 
-// originAlive reports whether the breaker lets a live call through.
+// originAlive reports whether the breaker lets a live call through. Once the
+// cooldown elapses it admits exactly one half-open probe; concurrent callers
+// stay fast-failed until the probe reports a result.
 func (p *Provider) originAlive() bool {
 	p.breakerMu.Lock()
 	defer p.breakerMu.Unlock()
-	return time.Now().After(p.deadUntil)
+	if p.deadUntil.IsZero() {
+		return true
+	}
+	if time.Now().Before(p.deadUntil) {
+		return false
+	}
+	if p.probing {
+		return false
+	}
+	p.probing = true
+	return true
 }
 
 // markResult updates the breaker after a live miruro call: 403s accumulate
@@ -344,6 +357,7 @@ func (p *Provider) originAlive() bool {
 func (p *Provider) markResult(status int) {
 	p.breakerMu.Lock()
 	defer p.breakerMu.Unlock()
+	p.probing = false
 	if status == http.StatusForbidden {
 		p.consecutive403s++
 		if p.consecutive403s >= breakerThreshold {
@@ -365,6 +379,7 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) ([]by
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
+		p.markResult(0)
 		return nil, err
 	}
 	// Header set mirrors the browser capture in miruro.to.har; Cloudflare
@@ -622,24 +637,27 @@ func (p *Provider) Servers(ctx context.Context, episodeID string, _ url.Values) 
 }
 
 func (p *Provider) fetchPlay(ctx context.Context, animeID, n string) ([]byte, error) {
+	var playErr error
 	body, err := p.get(ctx, "/api/v1/anime/"+url.PathEscape(animeID)+"/episodes/"+url.PathEscape(n)+"/play", nil)
-	if err == nil {
-		if decoded, derr := decodeCatalog(body); derr == nil {
-			if _, perr := parsePlay(decoded); perr == nil {
-				return decoded, nil
-			}
+	if err != nil {
+		playErr = err
+	} else {
+		decoded, derr := decodeCatalog(body)
+		if derr != nil {
+			playErr = derr
+		} else if _, perr := parsePlay(decoded); perr != nil {
+			playErr = perr
+		} else {
+			return decoded, nil
 		}
 	}
-	if errors.Is(err, errOriginDead) {
-		return nil, err
+	if errors.Is(playErr, errOriginDead) {
+		return nil, playErr
 	}
 	// Legacy endpoint from miruro.to.har.
 	legacy, lerr := p.get(ctx, "/api/sources", url.Values{"id": {animeID}, "n": {n}})
 	if lerr != nil {
-		if err != nil {
-			return nil, fmt.Errorf("%v (legacy fallback: %v)", err, lerr)
-		}
-		return nil, lerr
+		return nil, fmt.Errorf("%v (legacy fallback: %v)", playErr, lerr)
 	}
 	return legacy, nil
 }

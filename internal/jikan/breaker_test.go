@@ -15,13 +15,85 @@ func resetBreaker(t *testing.T) {
 	deadUntil := breaker.deadUntil
 	breaker.deadUntil = time.Time{}
 	breaker.fails = 0
+	breaker.probing = false
 	breaker.Unlock()
 	t.Cleanup(func() {
 		breaker.Lock()
 		breaker.deadUntil = deadUntil
 		breaker.fails = 0
+		breaker.probing = false
 		breaker.Unlock()
 	})
+}
+
+func TestCircuitBreakerHalfOpenSingleProbe(t *testing.T) {
+	resetBreaker(t)
+	breaker.Lock()
+	breaker.deadUntil = time.Now().Add(-time.Second)
+	breaker.Unlock()
+	if !originAlive() {
+		t.Fatal("first caller after cooldown should probe")
+	}
+	if originAlive() {
+		t.Fatal("concurrent caller should not probe while the first is in flight")
+	}
+	abortProbe()
+	if !originAlive() {
+		t.Fatal("aborted probe should allow a new probe")
+	}
+	markResult(false)
+	if !originAlive() || !originAlive() {
+		t.Fatal("closed breaker should admit all callers")
+	}
+}
+
+func TestCircuitBreakerProbeFailureReopens(t *testing.T) {
+	resetBreaker(t)
+	for i := 0; i < breakerThreshold; i++ {
+		markResult(true)
+	}
+	breaker.Lock()
+	fails := breaker.fails
+	deadUntil := breaker.deadUntil
+	breaker.Unlock()
+	if fails != breakerThreshold {
+		t.Errorf("fails = %d, want %d (must not reset when tripping)", fails, breakerThreshold)
+	}
+	if !time.Now().Before(deadUntil) {
+		t.Fatal("breaker should be open")
+	}
+	// Cooldown elapses; one probe failure re-opens immediately.
+	breaker.Lock()
+	breaker.deadUntil = time.Now().Add(-time.Second)
+	breaker.Unlock()
+	if !originAlive() {
+		t.Fatal("probe not admitted after cooldown")
+	}
+	markResult(true)
+	if originAlive() {
+		t.Fatal("failed probe should re-open breaker immediately")
+	}
+}
+
+func TestBodyReadErrorCountsAsNetworkFailure(t *testing.T) {
+	resetBreaker(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":`))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, HTTP: srv.Client()}
+	var out any
+	if err := c.GetJSON(context.Background(), "/truncated", &out); err == nil {
+		t.Fatal("truncated body should error")
+	}
+	breaker.Lock()
+	fails := breaker.fails
+	breaker.Unlock()
+	if fails != 1 {
+		t.Errorf("fails = %d, want 1 after body read error", fails)
+	}
 }
 
 func TestCircuitBreakerSkipsDeadOrigin(t *testing.T) {

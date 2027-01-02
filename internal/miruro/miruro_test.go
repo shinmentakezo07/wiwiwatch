@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/titlematch"
@@ -206,6 +207,65 @@ func TestServersPlayFallsBackToLegacy(t *testing.T) {
 	}
 }
 
+func TestAniListFallbackUsesSharedClient(t *testing.T) {
+	p := &Provider{}
+	if got := p.anilistProvider().C; got != anilist.SharedClient() {
+		t.Errorf("miruro AniList fallback client = %p, want shared client %p", got, anilist.SharedClient())
+	}
+}
+
+func TestServersPreservesPlayDecodeError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/anime/abc/episodes/8/play":
+			_, _ = w.Write([]byte("not-json-play-body"))
+		case "/api/sources":
+			http.Error(w, "legacy down", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p := &Provider{C: &Client{Base: srv.URL, HTTP: srv.Client(), UserAgent: "test"}}
+	_, err := p.Servers(context.Background(), "abc:8", nil)
+	if err == nil {
+		t.Fatal("want error when both play and legacy fail")
+	}
+	if !strings.Contains(err.Error(), "legacy fallback") || !strings.Contains(err.Error(), "play") {
+		t.Errorf("error lost play decode/parse cause: %v", err)
+	}
+}
+
+func TestCircuitBreakerHalfOpenSingleProbe(t *testing.T) {
+	p := &Provider{C: &Client{Base: "http://127.0.0.1:1", HTTP: http.DefaultClient, UserAgent: "test"}}
+	p.breakerMu.Lock()
+	p.deadUntil = time.Now().Add(-time.Second)
+	p.breakerMu.Unlock()
+	if !p.originAlive() {
+		t.Fatal("first caller after cooldown should probe")
+	}
+	if p.originAlive() {
+		t.Fatal("concurrent caller should not probe while the first is in flight")
+	}
+	// Successful probe closes the breaker and reopens normal traffic.
+	p.markResult(http.StatusOK)
+	if !p.originAlive() || !p.originAlive() {
+		t.Fatal("closed breaker should admit all callers")
+	}
+	// A failed probe re-opens the breaker immediately.
+	p.breakerMu.Lock()
+	p.deadUntil = time.Now().Add(-time.Second)
+	p.consecutive403s = breakerThreshold - 1
+	p.breakerMu.Unlock()
+	if !p.originAlive() {
+		t.Fatal("probe after cooldown not admitted")
+	}
+	p.markResult(http.StatusForbidden)
+	if p.originAlive() {
+		t.Fatal("failed probe should re-open breaker")
+	}
+}
+
 func TestTitleScore(t *testing.T) {
 	cases := []struct {
 		a, b string
@@ -257,14 +317,11 @@ func TestAniListFallbackSearchAndEpisodes(t *testing.T) {
 	}))
 	defer al.Close()
 
-	old := anilistEndpoint
-	anilistEndpoint = al.URL
-	defer func() { anilistEndpoint = old }()
-
 	p := &Provider{
 		C:  &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
 		aw: fakeFB{},
 		an: fakeFB{},
+		al: &anilist.Provider{C: &anilist.Client{Base: al.URL, HTTP: al.Client()}},
 	}
 
 	// Search falls back to AniList when miruro returns 403.
@@ -629,10 +686,6 @@ func TestAliasFallbackMatchesAlternateTitle(t *testing.T) {
 	}))
 	defer al.Close()
 
-	old := anilistEndpoint
-	anilistEndpoint = al.URL
-	defer func() { anilistEndpoint = old }()
-
 	// aniyan only knows the romaji title; aniwatch finds nothing.
 	fb := fakeFB{
 		searchFunc: func(query string) []provider.SearchResult {
@@ -652,6 +705,7 @@ func TestAliasFallbackMatchesAlternateTitle(t *testing.T) {
 		C:  &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
 		aw: fakeFB{},
 		an: fb,
+		al: &anilist.Provider{C: &anilist.Client{Base: al.URL, HTTP: al.Client()}},
 	}
 
 	eps, err := p.Episodes(context.Background(), "114129", nil)

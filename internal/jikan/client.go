@@ -52,28 +52,53 @@ var (
 		sync.Mutex
 		fails     int
 		deadUntil time.Time
+		probing   bool // half-open probe in flight after cooldown
 	}
 )
 
+// originAlive reports whether the breaker lets a live call through. Once the
+// cooldown elapses it admits exactly one half-open probe; concurrent callers
+// stay fast-failed until the probe reports a result.
 func originAlive() bool {
 	breaker.Lock()
 	defer breaker.Unlock()
-	return breaker.deadUntil.IsZero() || time.Now().After(breaker.deadUntil)
+	if breaker.deadUntil.IsZero() {
+		return true
+	}
+	if time.Now().Before(breaker.deadUntil) {
+		return false
+	}
+	if breaker.probing {
+		return false
+	}
+	breaker.probing = true
+	return true
+}
+
+// abortProbe releases a half-open probe slot without recording a result (for
+// callers cancelled before any HTTP exchange happened).
+func abortProbe() {
+	breaker.Lock()
+	breaker.probing = false
+	breaker.Unlock()
 }
 
 // markResult tracks consecutive network failures; any completed HTTP
-// exchange (even a 429/500) means the origin is reachable.
+// exchange (even a 429/500) means the origin is reachable. When the threshold
+// trips, fails is kept at the threshold so a failed half-open probe re-opens
+// the breaker immediately.
 func markResult(netErr bool) {
 	breaker.Lock()
 	defer breaker.Unlock()
+	breaker.probing = false
 	if !netErr {
 		breaker.fails = 0
+		breaker.deadUntil = time.Time{}
 		return
 	}
 	breaker.fails++
 	if breaker.fails >= breakerThreshold {
 		breaker.deadUntil = time.Now().Add(breakerCooldown)
-		breaker.fails = 0
 	}
 }
 
@@ -164,11 +189,13 @@ func (c *Client) get(ctx context.Context, path string) (int, http.Header, []byte
 		case c.sem <- struct{}{}:
 			defer func() { <-c.sem }()
 		case <-ctx.Done():
+			abortProbe()
 			return 0, nil, nil, ctx.Err()
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+path, nil)
 	if err != nil {
+		abortProbe()
 		return 0, nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
@@ -178,11 +205,12 @@ func (c *Client) get(ctx context.Context, path string) (int, http.Header, []byte
 		markResult(true)
 		return 0, nil, nil, err
 	}
-	markResult(false)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		markResult(true)
 		return 0, nil, nil, err
 	}
+	markResult(false)
 	return resp.StatusCode, resp.Header, body, nil
 }

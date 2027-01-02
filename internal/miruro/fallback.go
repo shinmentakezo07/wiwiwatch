@@ -1,13 +1,9 @@
 package miruro
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -20,10 +16,6 @@ import (
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/titlematch"
-)
-
-var (
-	anilistEndpoint = "https://graphql.anilist.co"
 )
 
 const fallbackTTL = 5 * time.Minute
@@ -228,51 +220,11 @@ func (m anilistMedia) Titles() []string {
 	return uniqueTitles(raw)
 }
 
+// anilistQuery routes fallback queries through the shared AniList client
+// (anilist.SharedClient via the anilist provider), honoring ANILIST_BASE and
+// sharing its concurrency cap, query cache and 429 retry policy.
 func (p *Provider) anilistQuery(ctx context.Context, query string, vars map[string]any, out any) error {
-	payload, err := json.Marshal(map[string]any{"query": query, "variables": vars})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, anilistEndpoint, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	ua := userAgent
-	if p.C != nil && p.C.UserAgent != "" {
-		ua = p.C.UserAgent
-	}
-	req.Header.Set("User-Agent", ua)
-	client := http.DefaultClient
-	if p.C != nil && p.C.HTTP != nil {
-		client = p.C.HTTP
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("anilist: HTTP %d", resp.StatusCode)
-	}
-	var env struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if err := json.Unmarshal(body, &env); err != nil {
-		return fmt.Errorf("anilist: %w", err)
-	}
-	if len(env.Errors) > 0 {
-		return fmt.Errorf("anilist: %s", env.Errors[0].Message)
-	}
-	return json.Unmarshal(env.Data, out)
+	return p.anilistProvider().C.Query(ctx, query, vars, out)
 }
 
 func (p *Provider) anilistSearch(ctx context.Context, query string, page, perPage int) (provider.SearchPage, error) {

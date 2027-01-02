@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var uriAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
+var uriAttrRe = regexp.MustCompile(`URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))`)
 
 // Headers are the upstream request headers a provider's CDN requires.
 // Query holds extra query parameters the provider's CDN expects on every
@@ -36,7 +36,17 @@ func Rewrite(playlist []byte, base *url.URL, h Headers) []byte {
 		if strings.HasPrefix(trim, "#") {
 			lines[i] = uriAttrRe.ReplaceAllStringFunc(line, func(s string) string {
 				m := uriAttrRe.FindStringSubmatch(s)
-				return `URI="` + ProxyURL(base, m[1], h) + `"`
+				ref := ""
+				for _, g := range m[1:] {
+					if g != "" {
+						ref = g
+						break
+					}
+				}
+				if ref == "" {
+					return s
+				}
+				return `URI="` + ProxyURL(base, ref, h) + `"`
 			})
 			continue
 		}

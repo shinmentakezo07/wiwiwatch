@@ -18,6 +18,12 @@ import (
 	"aniwatchproxy/internal/provider"
 )
 
+// newTestHandler builds the gateway without the background catalog prewarm so
+// tests never hit live upstreams or leak the warmup goroutine.
+func newTestHandler() http.Handler {
+	return NewWithOptions(Options{DisableWarmup: true})
+}
+
 type fakeProvider struct {
 	name     string
 	caps     []string
@@ -65,6 +71,7 @@ func (f *fakeProvider) Stream(context.Context, string, url.Values) provider.Sour
 }
 
 func TestHLSProxyRewritesPlaylistAndStreamsSegment(t *testing.T) {
+	t.Setenv("HLS_ALLOWED_HOSTS", "127.0.0.1")
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/hls/index.m3u8":
@@ -83,7 +90,7 @@ func TestHLSProxyRewritesPlaylistAndStreamsSegment(t *testing.T) {
 	}))
 	defer up.Close()
 
-	h := New()
+	h := newTestHandler()
 	q := url.QueryEscape(up.URL + "/hls/index.m3u8")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/hls?url="+q, nil))
@@ -112,6 +119,7 @@ func TestHLSProxyRewritesPlaylistAndStreamsSegment(t *testing.T) {
 }
 
 func TestHLSProxyForwardsReferer(t *testing.T) {
+	t.Setenv("HLS_ALLOWED_HOSTS", "127.0.0.1")
 	var gotReferer string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotReferer = r.Header.Get("Referer")
@@ -120,7 +128,7 @@ func TestHLSProxyForwardsReferer(t *testing.T) {
 	}))
 	defer up.Close()
 
-	h := New()
+	h := newTestHandler()
 	q := url.QueryEscape(up.URL + "/master.m3u8")
 	ref := url.QueryEscape("https://megaplay.buzz/")
 	rec := httptest.NewRecorder()
@@ -137,6 +145,7 @@ func TestHLSProxyForwardsReferer(t *testing.T) {
 }
 
 func TestHLSProxyAppliesExtraQueryParams(t *testing.T) {
+	t.Setenv("HLS_ALLOWED_HOSTS", "127.0.0.1")
 	var upstreamRaw string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamRaw = r.URL.RawQuery
@@ -145,7 +154,7 @@ func TestHLSProxyAppliesExtraQueryParams(t *testing.T) {
 	}))
 	defer up.Close()
 
-	h := New()
+	h := newTestHandler()
 	q := url.QueryEscape(up.URL + "/hls/index.m3u8?token=T")
 	extra := url.QueryEscape("skip=8sG45")
 	rec := httptest.NewRecorder()
@@ -164,7 +173,7 @@ func TestHLSProxyAppliesExtraQueryParams(t *testing.T) {
 
 func TestHLSAllowlist(t *testing.T) {
 	t.Setenv("HLS_ALLOWED_HOSTS", "allowed.example, cdn.example")
-	h := New()
+	h := newTestHandler()
 	for _, path := range []string{
 		"/api/hls?url=" + url.QueryEscape("https://evil.test/seg.ts"),
 		"/api/hls?url=" + url.QueryEscape("https://notallowed.example/seg.ts"),
@@ -690,7 +699,7 @@ func TestEpisodesEnrichedWithAniListThumbnails(t *testing.T) {
 }
 
 func TestBadURLsRejected(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	for _, path := range []string{"/api/hls?url=javascript:alert(1)", "/api/aniwatch/stream?url=ftp://x", "/api/aniwatch/episodes/abc", "/api/aniwatch/servers/1;2", "/api/aniyan/search", "/api/reanime/search?q=", "/api/search", "/api/match"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -701,7 +710,7 @@ func TestBadURLsRejected(t *testing.T) {
 }
 
 func TestIndexServed(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	// SPA shell is served for the root and for client-side routes.
 	for _, path := range []string{"/", "/search?q=naruto", "/anime/aniwatch/1"} {
 		rec := httptest.NewRecorder()
@@ -718,7 +727,7 @@ func TestIndexServed(t *testing.T) {
 }
 
 func TestProvidersEndpointAndRouting(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 	if rec.Code != http.StatusOK {
@@ -745,7 +754,7 @@ func TestProvidersEndpointAndRouting(t *testing.T) {
 }
 
 func TestMiruroStreamDirectWithHeaders(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	q := url.Values{
 		"url":     {"https://violet12.example/m/KEY/master.m3u8"},
 		"referer": {"https://ultracloud.cc/"},
@@ -856,7 +865,7 @@ func TestHLSRejectsRedirectOutsideAllowlist(t *testing.T) {
 
 	ru, _ := url.Parse(redirector.URL)
 	t.Setenv("HLS_ALLOWED_HOSTS", ru.Hostname())
-	h := New()
+	h := newTestHandler()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
 		"/api/hls?url="+url.QueryEscape(redirector.URL+"/seg.ts"), nil))
@@ -910,7 +919,7 @@ func TestWarmCatalogsPopulatesCache(t *testing.T) {
 }
 
 func TestUserStateRoundTrip(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	// First GET assigns the anonymous cookie and returns empty state.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user", nil))
@@ -971,7 +980,7 @@ func TestUserStateRoundTrip(t *testing.T) {
 }
 
 func TestUserWatchlistRoundTrip(t *testing.T) {
-	h := New()
+	h := newTestHandler()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user", nil))
 	if rec.Code != http.StatusOK {

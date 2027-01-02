@@ -212,36 +212,71 @@ func stripHTML(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Episodes returns MAL's episode list (titles only; no thumbnails).
+// maxEpisodePages caps how many Jikan episode pages are fetched (100 episodes
+// per page on Jikan v4, so this covers long series up to 3000 episodes).
+const maxEpisodePages = 30
+
+// Episodes returns MAL's episode list (titles only; no thumbnails), following
+// Jikan's pagination up to maxEpisodePages so long series are complete.
 func (p *Provider) Episodes(ctx context.Context, id string, opts url.Values) ([]provider.Episode, error) {
 	num, err := strconv.Atoi(id)
 	if err != nil {
 		return nil, fmt.Errorf("jikan: bad id %q", id)
 	}
-	var out struct {
-		Data []struct {
-			MalID int    `json:"mal_id"`
-			Title string `json:"title"`
-		} `json:"data"`
-	}
-	if err := p.C.GetJSON(ctx, fmt.Sprintf("/anime/%d/episodes", num), &out); err != nil {
-		return nil, err
-	}
-	eps := make([]provider.Episode, 0, len(out.Data))
-	for i, e := range out.Data {
-		number := e.MalID
-		if number == 0 {
-			number = i + 1
+	var eps []provider.Episode
+	for page := 1; page <= maxEpisodePages; page++ {
+		path := fmt.Sprintf("/anime/%d/episodes", num)
+		if page > 1 {
+			path += fmt.Sprintf("?page=%d", page)
 		}
-		title := e.Title
-		if title == "" {
-			title = fmt.Sprintf("Episode %d", number)
+		var out struct {
+			Pagination struct {
+				LastVisiblePage int  `json:"last_visible_page"`
+				HasNextPage     bool `json:"has_next_page"`
+			} `json:"pagination"`
+			Data []struct {
+				MalID int    `json:"mal_id"`
+				Title string `json:"title"`
+			} `json:"data"`
 		}
-		eps = append(eps, provider.Episode{
-			Number: number,
-			ID:     strconv.Itoa(number),
-			Title:  title,
-		})
+		if err := p.C.GetJSON(ctx, path, &out); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("jikan: episodes page %d: %w", page, err)
+		}
+		for _, e := range out.Data {
+			number := e.MalID
+			if number == 0 {
+				number = len(eps) + 1
+			}
+			title := e.Title
+			if title == "" {
+				title = fmt.Sprintf("Episode %d", number)
+			}
+			eps = append(eps, provider.Episode{
+				Number: number,
+				ID:     strconv.Itoa(number),
+				Title:  title,
+			})
+		}
+		if len(out.Data) == 0 {
+			break
+		}
+		last := out.Pagination.LastVisiblePage
+		if last > 0 {
+			if page >= last {
+				break
+			}
+		} else if !out.Pagination.HasNextPage {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if eps == nil {
+		eps = []provider.Episode{}
 	}
 	return eps, nil
 }

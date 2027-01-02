@@ -25,14 +25,45 @@ type bucket struct {
 	last   time.Time
 }
 
+// limiterMaxBuckets and limiterIdleTTL bound the per-key bucket map: idle
+// buckets are swept and the least-recently-used bucket is evicted when full
+// (vars so tests can shorten them).
+var (
+	limiterMaxBuckets = 4096
+	limiterIdleTTL    = 10 * time.Minute
+)
+
 func NewLimiter(rate, burst float64) *Limiter {
-	if rate <= 0 {
+	if rate <= 0 || math.IsInf(rate, 0) || math.IsNaN(rate) {
 		rate = 8
 	}
-	if burst <= 0 {
+	if burst <= 0 || math.IsInf(burst, 0) || math.IsNaN(burst) {
 		burst = rate
 	}
 	return &Limiter{buckets: map[string]*bucket{}, rate: rate, burst: burst}
+}
+
+// evictLocked frees bucket slots when the map is full: idle buckets first,
+// then the least-recently-used one.
+func (l *Limiter) evictLocked(now time.Time) {
+	for h, b := range l.buckets {
+		if now.Sub(b.last) > limiterIdleTTL {
+			delete(l.buckets, h)
+		}
+	}
+	if len(l.buckets) < limiterMaxBuckets {
+		return
+	}
+	var oldestHost string
+	var oldest time.Time
+	for h, b := range l.buckets {
+		if oldestHost == "" || b.last.Before(oldest) {
+			oldestHost, oldest = h, b.last
+		}
+	}
+	if oldestHost != "" {
+		delete(l.buckets, oldestHost)
+	}
 }
 
 // Wait blocks until a token for host is available or ctx is done.
@@ -41,7 +72,11 @@ func (l *Limiter) Wait(ctx context.Context, host string) error {
 		l.mu.Lock()
 		b := l.buckets[host]
 		if b == nil {
-			b = &bucket{tokens: l.burst, last: time.Now()}
+			now := time.Now()
+			if limiterMaxBuckets > 0 && len(l.buckets) >= limiterMaxBuckets {
+				l.evictLocked(now)
+			}
+			b = &bucket{tokens: l.burst, last: now}
 			l.buckets[host] = b
 		}
 		now := time.Now()
@@ -72,7 +107,7 @@ var Default = NewLimiter(envRate(), 0)
 
 func envRate() float64 {
 	if v := os.Getenv("UPSTREAM_RPS"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
 			return f
 		}
 	}

@@ -12,12 +12,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,13 +99,27 @@ const (
 	// with HLS_MAX_SEGMENT_BYTES. Generous for one segment/init chunk.
 	defaultMaxSegmentBytes int64 = 64 << 20
 
+	// maxPlaylistBytes bounds one HLS playlist response; larger playlists are
+	// rejected instead of silently truncated.
+	maxPlaylistBytes int64 = 5 << 20
+
 	// defaultHLSClientRPS throttles handleHLS per client IP; override with
 	// HLS_CLIENT_RPS.
 	defaultHLSClientRPS = 20
 )
 
+// providerRequestTimeout bounds a single-provider request (var so tests can
+// shorten it). Providers may chain several upstream calls per request.
+var providerRequestTimeout = 20 * time.Second
+
+var errHLSBlockedIP = errors.New("host resolves to a private or reserved address")
+
+// searchCacheKey builds a cache key from normalized paging values and only the
+// provider-relevant opts (cursor for miruro search); unknown query params and
+// raw per_page spellings must not fragment the cache.
 func searchCacheKey(name, q string, opts url.Values) string {
-	return name + "|" + titlematch.Norm(q) + "|" + opts.Get("page") + "|" + opts.Get("per_page") + "|" + opts.Get("cursor")
+	page, perPage := provider.PageOpts(opts, 50)
+	return name + "|" + titlematch.Norm(q) + "|" + strconv.Itoa(page) + "|" + strconv.Itoa(perPage) + "|" + opts.Get("cursor")
 }
 
 // maxSegmentBytes returns the configured HLS segment size cap.
@@ -119,7 +135,7 @@ func maxSegmentBytes() int64 {
 // hlsClientRPS returns the configured per-client HLS request rate.
 func hlsClientRPS() float64 {
 	if v := os.Getenv("HLS_CLIENT_RPS"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
 			return f
 		}
 	}
@@ -137,19 +153,158 @@ func (s *server) clientLimiter() *httpx.Limiter {
 	return s.hlsLimiter
 }
 
+// hlsBlockedIP reports whether ip is a loopback, private, link-local,
+// multicast, unspecified or otherwise reserved address that /api/hls must
+// never fetch (cloud metadata lives in link-local 169.254.0.0/16).
+func hlsBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsUnspecified() ||
+			ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() ||
+			ip4.IsMulticast() || ip4.IsInterfaceLocalMulticast() {
+			return true
+		}
+		switch {
+		case ip4[0] == 0, ip4[0] >= 240: // 0.0.0.0/8, 240.0.0.0/4, broadcast
+			return true
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127: // 100.64.0.0/10 CGNAT
+			return true
+		case ip4[0] == 192 && ip4[1] == 0 && (ip4[2] == 0 || ip4[2] == 2): // 192.0.0.0/24, 192.0.2.0/24
+			return true
+		case ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19): // 198.18.0.0/15 benchmark
+			return true
+		case ip4[0] == 198 && ip4[1] == 51 && ip4[2] == 100: // 198.51.100.0/24
+			return true
+		case ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113: // 203.0.113.0/24
+			return true
+		}
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if len(ip) == net.IPv6len {
+		// IPv4-compatible (::/96), NAT64 (64:ff9b::/96), 6to4 (2002::/16),
+		// Teredo (2001::/32) and documentation (2001:db8::/32) prefixes.
+		if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 &&
+			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
+			ip[8] == 0 && ip[9] == 0 && ip[10] == 0 && ip[11] == 0 {
+			return true
+		}
+		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b {
+			return true
+		}
+		if ip[0] == 0x20 && ip[1] == 0x02 {
+			return true
+		}
+		if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00 {
+			return true
+		}
+		if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
+			return true
+		}
+	}
+	return false
+}
+
+// hlsHostExplicit reports whether host matches an explicit HLS_ALLOWED_HOSTS
+// entry (operator opt-in, including for private/internal addresses).
+func (s *server) hlsHostExplicit(host string) bool {
+	if len(s.hlsAllowed) == 0 {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, h := range s.hlsAllowed {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+// hlsResolveHost resolves host and returns the addresses to dial, refusing
+// private/loopback/link-local/metadata/reserved IPs unless the host is
+// explicitly allowlisted via HLS_ALLOWED_HOSTS.
+func (s *server) hlsResolveHost(ctx context.Context, host string) ([]net.IP, error) {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if host == "" {
+		return nil, errors.New("empty host")
+	}
+	explicit := s.hlsHostExplicit(host)
+	if ip := net.ParseIP(host); ip != nil {
+		if !explicit && hlsBlockedIP(ip) {
+			return nil, errHLSBlockedIP
+		}
+		return []net.IP{ip}, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, errors.New("no addresses for host")
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if !explicit && hlsBlockedIP(a.IP) {
+			return nil, errHLSBlockedIP
+		}
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+// hlsTransport builds the HLS transport with a dialer that validates every
+// resolved IP before connecting (catching DNS rebinding and redirects).
+func (s *server) hlsTransport() *http.Transport {
+	tr := streamTransport.Clone()
+	base := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := s.hlsResolveHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, derr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr == nil {
+			lastErr = errors.New("no addresses to dial")
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
 // hlsHTTPClient returns the client for HLS playback fetches. Redirects are
-// re-checked against the host allowlist: it only guards the URL we were asked
-// for, and the default policy would happily follow a hop to any host.
+// re-checked against the host allowlist and the private-IP guard: it only
+// guards the URL we were asked for, and the default policy would happily
+// follow a hop to any host.
 func (s *server) hlsHTTPClient() *http.Client {
 	s.hlsClientOnce.Do(func() {
 		s.hlsClient = &http.Client{
-			Transport: streamTransport,
+			Transport: s.hlsTransport(),
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("stopped after 10 redirects")
 				}
 				if !s.hlsHostAllowed(req.URL.Hostname()) {
 					return errors.New("redirect to a host not allowed by HLS_ALLOWED_HOSTS")
+				}
+				if _, err := s.hlsResolveHost(req.Context(), req.URL.Hostname()); err != nil {
+					return errors.New("redirect to a private or reserved address is not allowed")
 				}
 				return nil
 			},
@@ -162,23 +317,34 @@ func (s *server) hlsHTTPClient() *http.Client {
 // per-client rate limiting. Falls back to the raw RemoteAddr if it has no
 // port (e.g. already just a host, or a malformed address).
 //
-// With HLS_TRUST_PROXY=1 the leftmost X-Forwarded-For entry wins: behind a
-// reverse proxy every request shares the proxy's address, which would collapse
-// the per-client throttle into one global bucket. Only enable it when the
-// gateway is not directly reachable, since the header is client-supplied.
+// With HLS_TRUST_PROXY=1 the leftmost X-Forwarded-For entry wins when the
+// socket peer is a loopback/private address (the operator's reverse proxy):
+// behind a reverse proxy every request shares the proxy's address, which
+// would collapse the per-client throttle into one global bucket. A direct
+// client on a public address cannot spoof the header.
 func clientIP(r *http.Request) string {
-	if os.Getenv("HLS_TRUST_PROXY") == "1" {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if os.Getenv("HLS_TRUST_PROXY") == "1" && trustedProxyPeer(host) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(first) != nil {
 				return first
 			}
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
 	return host
+}
+
+// trustedProxyPeer reports whether host is a loopback or private address, i.e.
+// plausibly an operator-controlled reverse proxy.
+func trustedProxyPeer(host string) bool {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
 }
 
 // searchPages lazily initializes the search/catalog cache so zero-value test
@@ -238,8 +404,9 @@ func (s *server) enrichThumbnails(ctx context.Context, eps []provider.Episode, t
 }
 
 // fetchThumbnails resolves title → AniList media → episode number → image.
-// Mirrors miruro's fallback matching: strict titlematch.Score, then
-// PrefixScore as a last resort.
+// Only strict/canonical matches (MatchScore >= 50) qualify: the 45-point
+// prefix tier is reserved for miruro's playback fallback, so a sequel cannot
+// inherit the original's episode images.
 func (s *server) fetchThumbnails(ctx context.Context, title string) map[int]string {
 	none := map[int]string{}
 	al, ok := s.providers["anilist"]
@@ -257,7 +424,7 @@ func (s *server) fetchThumbnails(ctx context.Context, title string) map[int]stri
 			best, bestID = sc, r.ID
 		}
 	}
-	if best < 45 {
+	if best < 50 {
 		return none
 	}
 	eps, err := al.Episodes(ctx, bestID, nil)
@@ -296,7 +463,9 @@ func (s *server) cachedSearch(ctx context.Context, name string, p provider.Provi
 // misses are coalesced via episodeFlight into a single upstream call; each
 // caller still gets its own copy of the slice so none can mutate another's.
 func (s *server) cachedEpisodes(ctx context.Context, name string, p provider.Provider, id string, opts url.Values) ([]provider.Episode, error) {
-	key := name + "|" + id + "|" + opts.Encode()
+	// Only provider-relevant opts belong in the key: ?title= drives thumbnail
+	// enrichment and arbitrary junk params must not fragment/evict the cache.
+	key := name + "|" + id + "|" + opts.Get("slug")
 	if eps, ok := s.episodeLists().Get(key); ok {
 		out := make([]provider.Episode, len(eps))
 		copy(out, eps)
@@ -337,19 +506,22 @@ func parseAllowedHosts() []string {
 }
 
 func (s *server) hlsHostAllowed(host string) bool {
-	if len(s.hlsAllowed) == 0 {
-		return true
-	}
-	host = strings.ToLower(host)
-	for _, h := range s.hlsAllowed {
-		if host == h || strings.HasSuffix(host, "."+h) {
-			return true
-		}
-	}
-	return false
+	return len(s.hlsAllowed) == 0 || s.hlsHostExplicit(host)
 }
 
-func New() http.Handler {
+// Options configures NewWithOptions.
+type Options struct {
+	// DisableWarmup skips the background catalog prewarm loop (tests).
+	DisableWarmup bool
+	// Context cancels the background warmup loop when done (default Background).
+	Context context.Context
+}
+
+// New returns the gateway handler with background catalog prewarm enabled.
+func New() http.Handler { return NewWithOptions(Options{}) }
+
+// NewWithOptions returns the gateway handler with the given options.
+func NewWithOptions(o Options) http.Handler {
 	s := &server{
 		providers: map[string]provider.Provider{
 			"aniwatch": aniwatch.NewProvider(),
@@ -363,7 +535,13 @@ func New() http.Handler {
 		searchCache:  cache.New[provider.SearchPage](500, searchCacheTTL),
 		episodeCache: cache.New[[]provider.Episode](500, episodeCacheTTL),
 	}
-	go s.warmCatalogsLoop()
+	if !o.DisableWarmup {
+		ctx := o.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		go s.warmCatalogsLoop(ctx)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
@@ -390,18 +568,87 @@ func New() http.Handler {
 	return withCORS(withRecover(mux))
 }
 
+// responseTracker records whether a handler has started writing a response so
+// withRecover does not append a second status/body after a late panic.
+type responseTracker struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (t *responseTracker) WriteHeader(code int) {
+	t.wroteHeader = true
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *responseTracker) Write(b []byte) (int, error) {
+	t.wroteHeader = true
+	return t.ResponseWriter.Write(b)
+}
+
+func (t *responseTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter }
+
+func (t *responseTracker) Flush() {
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // withRecover turns a handler panic into a JSON 500 instead of a dropped
-// connection, and logs it once.
+// connection, and logs it with a stack trace once.
 func withRecover(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &responseTracker{ResponseWriter: w}
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("panic in %s %s: %v", r.Method, r.URL.Path, rec)
-				writeErr(w, http.StatusInternalServerError, "internal server error")
+				log.Printf("panic in %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				if !tw.wroteHeader {
+					writeErr(tw, http.StatusInternalServerError, "internal server error")
+				}
 			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(tw, r)
 	})
+}
+
+var (
+	indexOnce sync.Once
+	indexHTML []byte
+)
+
+// indexPage returns the embedded SPA shell, read once at first use.
+func indexPage() []byte {
+	indexOnce.Do(func() {
+		indexHTML, _ = webDist.ReadFile("web/dist/index.html")
+	})
+	return indexHTML
+}
+
+// serveEmbeddedFile streams one embedded file from web/dist.
+func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name, cacheControl string) {
+	f, err := webDist.Open("web/dist/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if cacheControl != "" {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
+	rs, ok := f.(io.ReadSeeker)
+	if !ok {
+		data, rerr := io.ReadAll(f)
+		if rerr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		rs = bytes.NewReader(data)
+	}
+	http.ServeContent(w, r, name, time.Time{}, rs)
 }
 
 // handleIndex serves the built Vite SPA (embedded from web/dist) and falls
@@ -411,33 +658,56 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 	if p == "" {
 		p = "index.html"
 	}
-	data, err := webDist.ReadFile("web/dist/" + p)
-	if err != nil {
-		if strings.HasPrefix(p, "assets/") {
-			http.NotFound(w, r)
-			return
-		}
-		data, err = webDist.ReadFile("web/dist/index.html")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(data)
+	if strings.HasPrefix(p, "assets/") {
+		serveEmbeddedFile(w, r, p, "public, max-age=31536000, immutable")
 		return
 	}
-	if strings.HasPrefix(p, "assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if p != "index.html" {
+		if f, err := webDist.Open("web/dist/" + p); err == nil {
+			st, serr := f.Stat()
+			_ = f.Close()
+			if serr == nil {
+				if st.IsDir() {
+					http.NotFound(w, r)
+					return
+				}
+				cc := ""
+				if strings.HasSuffix(p, ".html") {
+					cc = "no-cache"
+				}
+				serveEmbeddedFile(w, r, p, cc)
+				return
+			}
+		}
 	}
-	http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(data))
+	data := indexPage()
+	if len(data) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(data))
 }
+
+// contentSecurityPolicy keeps scripts same-origin while allowing the external
+// fonts, images, media, embed iframes and blob workers the SPA/player use.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+	"font-src 'self' data: https://fonts.gstatic.com; " +
+	"img-src 'self' data: blob: https: http:; " +
+	"media-src 'self' blob: https: http:; " +
+	"connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com; " +
+	"frame-src https: http:; worker-src 'self' blob:; " +
+	"object-src 'none'; base-uri 'self'; form-action 'self'"
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -498,7 +768,9 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "q is too long (max 200 chars)")
 		return
 	}
-	page, err := s.cachedSearch(r.Context(), name, p, q, r.URL.Query())
+	ctx, cancel := context.WithTimeout(r.Context(), providerRequestTimeout)
+	defer cancel()
+	page, err := s.cachedSearch(ctx, name, p, q, r.URL.Query())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -839,13 +1111,17 @@ func buildUnifiedWith(q string, names []string, pages map[string]provider.Search
 var catalogSections = []string{"trending", "popular", "latest", "new", "upcoming", "top"}
 
 func catalogCacheKey(name, section string, opts url.Values) string {
-	return "catalog|" + name + "|" + strings.ToLower(section) + "|" + opts.Get("page") + "|" + opts.Get("per_page")
+	page, perPage := provider.PageOpts(opts, 50)
+	return "catalog|" + name + "|" + strings.ToLower(section) + "|" + strconv.Itoa(page) + "|" + strconv.Itoa(perPage)
 }
 
 // warmCatalogs refreshes every provider's first catalog page for the home
 // rows and writes it straight into the cache, so the UI stays fast even when
 // the 10-minute TTLs roll over.
 func (s *server) warmCatalogs(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	// Matches the frontend's first catalog page (PER_PAGE in useCatalog.ts).
 	opts := url.Values{"page": {"1"}, "per_page": {"18"}}
 	var wg sync.WaitGroup
@@ -867,13 +1143,22 @@ func (s *server) warmCatalogs(ctx context.Context) {
 }
 
 // warmCatalogsLoop pre-fills the catalog caches on startup and refreshes them
-// every 5 minutes (half the cache TTL).
-func (s *server) warmCatalogsLoop() {
+// every 5 minutes (half the cache TTL), stopping when ctx is cancelled.
+func (s *server) warmCatalogsLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		s.warmCatalogs(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		s.warmCatalogs(runCtx)
 		cancel()
-		time.Sleep(5 * time.Minute)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -1213,7 +1498,8 @@ func resultKey(r provider.SearchResult) string {
 
 // titleMatchScore scores query against a unified group's title, aliases and
 // provider listings. Canonical (or loose plural) equality wins, then strict
-// Score, then PrefixScore as a last resort.
+// Score; the 45-point prefix tier is reserved for miruro's playback fallback
+// and must not auto-resolve a sequel here.
 func titleMatchScore(query string, r *unifiedResult) int {
 	candidates := make([]string, 0, 1+len(r.aliases)+2*len(r.Providers))
 	candidates = append(candidates, r.Title)
@@ -1239,7 +1525,7 @@ func (s *server) findUnifiedMatch(title string, results []*unifiedResult) *unifi
 	bestScore := 0
 	for _, r := range results {
 		sc := titleMatchScore(title, r)
-		if sc < 45 {
+		if sc < 50 {
 			continue
 		}
 		if best == nil || sc > bestScore ||
@@ -1298,7 +1584,9 @@ func (s *server) handleProviderCatalog(w http.ResponseWriter, r *http.Request) {
 	if section == "" {
 		section = "trending"
 	}
-	page, err := s.cachedCatalog(r.Context(), name, p, section, r.URL.Query())
+	ctx, cancel := context.WithTimeout(r.Context(), providerRequestTimeout)
+	defer cancel()
+	page, err := s.cachedCatalog(ctx, name, p, section, r.URL.Query())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -1325,7 +1613,9 @@ func (s *server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "animeId must be numeric")
 		return
 	}
-	episodes, err := s.cachedEpisodes(r.Context(), name, p, id, r.URL.Query())
+	ctx, cancel := context.WithTimeout(r.Context(), providerRequestTimeout)
+	defer cancel()
+	episodes, err := s.cachedEpisodes(ctx, name, p, id, r.URL.Query())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -1333,7 +1623,7 @@ func (s *server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
 	// ?title= asks the gateway to merge AniList thumbnails into any
 	// provider's episode list (cachedEpisodes already returned a copy).
 	if title := r.URL.Query().Get("title"); title != "" && name != "anilist" {
-		s.enrichThumbnails(r.Context(), episodes, title)
+		s.enrichThumbnails(ctx, episodes, title)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"provider": name, "animeId": id, "episodes": episodes})
 }
@@ -1348,7 +1638,9 @@ func (s *server) handleServers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "episodeId must be numeric")
 		return
 	}
-	servers, err := p.Servers(r.Context(), id, r.URL.Query())
+	ctx, cancel := context.WithTimeout(r.Context(), providerRequestTimeout)
+	defer cancel()
+	servers, err := p.Servers(ctx, id, r.URL.Query())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -1367,7 +1659,9 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "url must be http(s)")
 		return
 	}
-	src := p.Stream(r.Context(), rawURL, r.URL.Query())
+	ctx, cancel := context.WithTimeout(r.Context(), providerRequestTimeout)
+	defer cancel()
+	src := p.Stream(ctx, rawURL, r.URL.Query())
 	writeJSON(w, http.StatusOK, struct {
 		Provider string `json:"provider"`
 		provider.Source
@@ -1405,8 +1699,19 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "host not allowed by HLS_ALLOWED_HOSTS")
 		return
 	}
-	// Open proxy by default; set HLS_ALLOWED_HOSTS (comma-separated suffixes)
-	// to restrict it before public exposure.
+	// SSRF guard: public hosts work with HLS_ALLOWED_HOSTS unset, but
+	// loopback/private/link-local/metadata/reserved addresses are refused
+	// after DNS resolution (and re-checked on every redirect and dial).
+	if _, err := s.hlsResolveHost(r.Context(), u.Hostname()); err != nil {
+		if errors.Is(err, errHLSBlockedIP) {
+			writeErr(w, http.StatusForbidden, "host resolves to a private or reserved address")
+		} else {
+			writeErr(w, http.StatusBadGateway, "host lookup failed")
+		}
+		return
+	}
+	// Set HLS_ALLOWED_HOSTS (comma-separated suffixes) to restrict which hosts
+	// may be proxied; explicit entries also opt private hosts in.
 	//
 	// q carries provider-mandated query params (miruro "bee"'s skip token).
 	// They are appended to every fetch because relative URIs inside a playlist
@@ -1456,19 +1761,27 @@ func (s *server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	finalURL := resp.Request.URL
+	if finalURL == nil {
+		finalURL = u
+	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	isPlaylist := strings.Contains(ct, "mpegurl") || strings.HasSuffix(strings.ToLower(u.Path), ".m3u8")
+	isPlaylist := strings.Contains(ct, "mpegurl") || strings.HasSuffix(strings.ToLower(finalURL.Path), ".m3u8")
 	if isPlaylist {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if int64(len(body)) > maxPlaylistBytes {
+			writeErr(w, http.StatusBadGateway, "playlist exceeds size cap")
 			return
 		}
 		if strings.HasPrefix(strings.TrimSpace(string(body)), "#EXTM3U") {
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(hls.Rewrite(body, resp.Request.URL, hdrs))
+			_, _ = w.Write(hls.Rewrite(body, finalURL, hdrs))
 			return
 		}
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))

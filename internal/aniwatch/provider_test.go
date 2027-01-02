@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"aniwatchproxy/internal/cache"
 )
 
 func TestParseSuggestions(t *testing.T) {
@@ -375,6 +377,11 @@ func TestEnrichHomeCardsResolvesCanonicalAnimeFromEpisodePage(t *testing.T) {
 }
 
 func TestEpisodeTotalCachedAndCoalesced(t *testing.T) {
+	// Reset the package-global cache so repeated runs (-count=N) start clean.
+	oldCache := epCountCache
+	epCountCache = cache.New[int](2000, 10*time.Minute)
+	defer func() { epCountCache = oldCache }()
+
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)

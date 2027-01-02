@@ -133,6 +133,21 @@ func TestCatalogPagination(t *testing.T) {
 	}
 }
 
+func TestMalformedPerPageDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":{"Page":{"pageInfo":{"total":10,"perPage":0,"currentPage":1,"hasNextPage":false},"media":[]}}}`)
+	}))
+	defer srv.Close()
+
+	page, err := newTestProvider(srv).Catalog(context.Background(), "top", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.TotalPages != 0 {
+		t.Errorf("totalPages = %d, want 0", page.TotalPages)
+	}
+}
+
 func TestSearch(t *testing.T) {
 	var sent string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

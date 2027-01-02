@@ -141,13 +141,17 @@ func (p *Provider) runPage(ctx context.Context, query string, vars map[string]an
 	for _, m := range out.Page.Media {
 		results = append(results, toResult(m))
 	}
+	totalPages := 0
+	if out.Page.PageInfo.PerPage > 0 {
+		totalPages = (out.Page.PageInfo.Total + out.Page.PageInfo.PerPage - 1) / out.Page.PageInfo.PerPage
+	}
 	return provider.SearchPage{
 		Results:    results,
 		Page:       vars["page"].(int),
 		PerPage:    out.Page.PageInfo.PerPage,
 		HasMore:    out.Page.PageInfo.HasNextPage,
 		Total:      out.Page.PageInfo.Total,
-		TotalPages: (out.Page.PageInfo.Total + out.Page.PageInfo.PerPage - 1) / out.Page.PageInfo.PerPage,
+		TotalPages: totalPages,
 	}, nil
 }
 

@@ -10,7 +10,7 @@ Currently wired providers:
 |------------|--------------------|-------------------|----------|-------|
 | `aniwatch` | aniwatchtv.ro REST | embed servers → resolver | MP4 + HLS + iframe fallback | resolves megaplay.su, kisskh, megaplay.buzz, vidtube.site, vidmoly.org, gogoanime.me.uk |
 | `aniyan`   | `/data/anime?slug=` | `/data/servers?chapter=` | HLS + iframe fallback | every server is a megaplay.buzz link, resolved by the aniwatch resolver |
-| `miruro`   | catalog v1 + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
+| `miruro`   | AniList catalog; catalog v1 search/episodes + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
 | `reanime`  | `/watch/{slug}/__data.json` | `/api/flix/{anilistId}/{ep}?mal=` | iframe embed | flixcloud.cc embeds (Cloudflare + WASM-encrypted HLS) |
 | `anilist`  | AniList GraphQL (`graphql.anilist.co`) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
 | `jikan`    | Jikan REST v4 (`api.jikan.moe`, MyAnimeList data) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
@@ -66,10 +66,10 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min). Optional `&title=` on streaming providers merges AniList per-episode thumbnails by title match (failures silent, cached 10 min) |
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
-| `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source, watchlist}` keyed by the anonymous `kaze_uid` cookie (sets it when missing) |
-| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`), `watchlist` (≤100 entries, deduped by `provider`+`animeId`, empty `provider`/`animeId` skipped); body ≤1 MiB |
+| `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source, watchlist}` keyed by the anonymous `kaze_uid` cookie (sets it when missing or malformed) |
+| `POST /api/user` | Update any subset of `history` (≤20), `progress` (≤1000 entries), `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`), `watchlist` (≤100 entries, deduped by `provider`+`animeId`, empty `provider`/`animeId` skipped); body ≤1 MiB, stored state ≤64 KiB |
 | `DELETE /api/user` | Clear history, progress, recents, catalog source and watchlist |
-| `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
+| `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin`; refuses loopback/private/link-local/metadata/reserved IPs after DNS resolution and on every redirect/dial (explicit `HLS_ALLOWED_HOSTS` entries opt in) |
 | `GET /` | Embedded test UI |
 
 Normalized shapes (`internal/provider`):
@@ -150,10 +150,16 @@ merges it from AniList when the request includes the title (see above).
 History, per-episode progress, the autoplay-next toggle, recent searches, the
 catalog source preference and the watchlist live **server-side in memory**
 (`internal/api/userdata.go`), keyed by an anonymous `HttpOnly` `kaze_uid`
-cookie (1 year). The watchlist holds up to 100 entries
+cookie (1 year, `SameSite=Lax`, `Secure` behind HTTPS). Cookies must be a
+server-issued 22-character random ID; missing or malformed values are replaced
+with a fresh one. The watchlist holds up to 100 entries
 (`{provider, animeId, title, image?}`), deduplicated by `provider`+`animeId`
 (keeping the first occurrence, entries missing `provider` or `animeId`
-skipped); `DELETE /api/user` clears it along with the other state. The SPA hydrates from `GET /api/user` on load and debounces
+skipped); `DELETE /api/user` clears it along with the other state. The store is
+bounded: at most 2000 viewers (least-recently-used eviction, 7-day idle TTL),
+≤64 KiB serialized state per viewer, ≤1000 progress entries, and capped
+field lengths; invalid JSON (including trailing data) or oversized states are
+rejected with a generic 400. The SPA hydrates from `GET /api/user` on load and debounces
 mutations to `POST /api/user` (700 ms, `keepalive`); the browser stores nothing
 persistent, only `sessionStorage` navigation handoff. Restarting the server
 clears viewer state; it is not shared across multiple processes.
@@ -212,7 +218,7 @@ is base64 of the embed URL. Resolvers live in `internal/aniwatch`:
 
 Captured in `miruro.to.har`. Two upstream generations are supported:
 
-- **Catalog v1 (primary):**
+- **Catalog v1 (search/episodes/play):**
   - `GET /api/v1/anime?q={query}&limit=15&is_adult=false` → search results
   - `GET /api/v1/anime?anilist_id_in=<anilistId>&limit=100` → miruro title id
   - `GET /api/v1/anime/{id}/episodes` → episodes (`kind:"regular"` only)
@@ -223,6 +229,10 @@ Captured in `miruro.to.har`. Two upstream generations are supported:
   - `GET /api/sources?id=<animeId>&n=<episode>` → same play shape (plain JSON)
   - `GET /watch/{id}/{slug}/__data.json?ep=1` → SvelteKit streamed devalue;
     episode list under `episodesData` (resolved through `Promise` chunks).
+
+**Catalog rows** (`Catalog`) are served from AniList GraphQL — not miruro's
+catalog — so they work even when miruro.to is Cloudflare-blocked; IDs are
+AniList-keyed, matching the search fallback IDs below.
 
 Miruro episode IDs in the gateway are `"{animeId}:{episodeNumber}"`. The
 episodes endpoint also accepts a numeric AniList id (resolved automatically),
@@ -242,8 +252,9 @@ through `/api/hls` using URLs from the HAR.
 When miruro itself is blocked, the provider degrades automatically instead of
 failing:
 
-- **Search** falls back to AniList GraphQL (`graphql.anilist.co`), returning
-  AniList-keyed IDs (e.g. `20` for Naruto).
+- **Search** falls back to AniList GraphQL through the shared AniList client
+  (honors `ANILIST_BASE`, shares the concurrency cap, query cache and 429
+  retries), returning AniList-keyed IDs (e.g. `20` for Naruto).
 - **Episodes** for numeric AniList IDs use the matched provider's episode list
   (real titles, IDs remapped to `"{anilistId}:{n}"`), falling back to AniList's
   episode count when no provider matches.
@@ -259,8 +270,9 @@ failing:
 - **Circuit breaker:** after 3 consecutive 403s the origin is marked
   unreachable for 5 minutes and every search/episodes/servers call skips the
   live request entirely, going straight to the fallback (a 200 anywhere
-  resets it). Without it, every request pays for a doomed round-trip to a
-  Cloudflare challenge page.
+  resets it). After the cooldown a single half-open probe is admitted; other
+  callers keep fast-failing until it reports a result. Without it, every
+  request pays for a doomed round-trip to a Cloudflare challenge page.
 - The real miruro path is still tried first and used whenever `MIRURO_BASE` is
   reachable.
 
@@ -354,15 +366,17 @@ playable streams.
   count and HTML-stripped synopsis. A pure-numeric `q` resolves directly via
   `GET /anime/{id}` so direct detail URLs (`/anime/jikan/{id}`) can hydrate
   their metadata.
-- **Episodes:** `GET /anime/{id}/episodes`; episode IDs are the 1-based
-  episode numbers.
+- **Episodes:** `GET /anime/{id}/episodes`, following Jikan's pagination up
+  to 30 pages (3000 episodes) so long series are complete; episode IDs are the
+  1-based episode numbers.
 - **Servers / streams:** not supported. `servers` returns an error and
   `stream` a `type:"error"` source pointing at a streaming provider.
 - **Client:** shared process-wide with a 2-call concurrency cap (Jikan asks
   ~3 req/s), up to 2 retries on HTTP 429/403 with a 1s delay, and a response
   cache (500 entries / 5 min) + singleflight. A network-error circuit breaker
-  (3 consecutive failures → 5-min fast-fail, then probe) keeps an unreachable
-  origin from stalling unified requests; cached responses are still served.
+  (3 consecutive failures → 5-min fast-fail, then a single half-open probe;
+  body-read failures count as network errors) keeps an unreachable origin from
+  stalling unified requests; cached responses are still served.
 
 ## Environment
 
@@ -378,10 +392,10 @@ playable streams.
 | `REANIME_UA` | desktop Chrome UA | User-Agent override |
 | `ANILIST_BASE` | `https://graphql.anilist.co` | AniList GraphQL endpoint (also used by miruro's fallback) |
 | `JIKAN_BASE` | `https://api.jikan.moe/v4` | Jikan (MyAnimeList) REST endpoint |
-| `HLS_ALLOWED_HOSTS` | – (any host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`) |
+| `HLS_ALLOWED_HOSTS` | – (any public host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`); explicit entries also allow private/loopback hosts |
 | `HLS_MAX_SEGMENT_BYTES` | `67108864` (64 MiB) | Cap on one HLS segment response; larger segments are refused |
-| `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second |
-| `HLS_TRUST_PROXY` | – | Set to `1` behind a reverse proxy so `X-Forwarded-For` keys the per-client throttle |
+| `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second (non-finite/invalid values fall back to the default) |
+| `HLS_TRUST_PROXY` | – | Set to `1` behind a reverse proxy so `X-Forwarded-For` keys the per-client throttle (honored only when the socket peer is loopback/private) |
 | `UPSTREAM_RPS` | `8` | Per-host requests/second limit for metadata calls (search, episodes, servers, resolvers) |
 
 ## Layout
@@ -405,8 +419,11 @@ web/                        Vite + React + TypeScript + Tailwind v4 frontend
 
 ## Known limitations
 
-- `/api/hls` is an open proxy unless `HLS_ALLOWED_HOSTS` is set — set a host
-  allowlist before public exposure.
+- `/api/hls` proxies any public http(s) host unless `HLS_ALLOWED_HOSTS` is
+  set; loopback/private/link-local/metadata/reserved IPs are always refused
+  after DNS resolution and re-checked on every redirect and dial. Explicit
+  `HLS_ALLOWED_HOSTS` entries opt private hosts in; set a host allowlist
+  before public exposure to restrict which public hosts may be proxied.
 - Miruro live API is Cloudflare-blocked from this environment; logic is
   covered by unit tests with inline fixtures, CDN playback verified directly.
 - Miruro's provider config (`proxy.rotate`, `hls.segments.origin`,
@@ -426,4 +443,6 @@ web/                        Vite + React + TypeScript + Tailwind v4 frontend
   (`at-api.js`, `watch.js`, `nodes_48…js`).
 - Signed stream URLs expire (~20–30 min); resolve per click, never cache.
 - Viewer state (`/api/user`) is in-memory and keyed by one cookie: lost on
-  server restart and not shared across multiple instances.
+  server restart and not shared across multiple instances. It is bounded
+  (2000 viewers LRU + 7-day idle TTL, ≤64 KiB per viewer) and only accepts
+  server-issued 22-character cookie IDs.

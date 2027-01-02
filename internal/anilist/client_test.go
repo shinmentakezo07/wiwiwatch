@@ -11,6 +11,14 @@ import (
 	"time"
 )
 
+func TestNewClientReadsAnilistBase(t *testing.T) {
+	t.Setenv("ANILIST_BASE", "https://mirror.example/")
+	c := NewClient()
+	if c.Base != "https://mirror.example" {
+		t.Errorf("Base = %q, want https://mirror.example", c.Base)
+	}
+}
+
 func TestQuerySendsGraphQLAndParses(t *testing.T) {
 	var body []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +162,26 @@ func TestQueryCoalescesIdenticalRequests(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&hits); n != 1 {
 		t.Errorf("upstream hits = %d, want 1 (coalesced)", n)
+	}
+}
+
+func TestQueryHTTPErrorBodyTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, strings.Repeat("x", 5000))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, HTTP: srv.Client()}
+	var out map[string]any
+	err := c.Query(context.Background(), "query{}", nil, &out)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if len(err.Error()) > 250 {
+		t.Errorf("error body not truncated: len=%d", len(err.Error()))
+	}
+	if !strings.Contains(err.Error(), "…") {
+		t.Errorf("truncated error missing ellipsis: %q", err.Error())
 	}
 }
 
