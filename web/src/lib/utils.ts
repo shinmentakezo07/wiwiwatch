@@ -19,6 +19,10 @@ export function isDataProvider(name: string): boolean {
   return DATA_PROVIDERS.includes(name)
 }
 
+export function isKnownProvider(name: string): boolean {
+  return PROVIDER_ORDER.includes(name)
+}
+
 export function orderedProviders(names: Iterable<string>): string[] {
   return Array.from(new Set(names)).sort((a, b) => {
     const ia = PROVIDER_ORDER.indexOf(a)
@@ -128,9 +132,23 @@ export function plainText(text: string): string {
     .trim()
 }
 
-export function clampText(text: string, max: number): string {
-  const flat = plainText(text)
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+// isRetryableError is false for circuit-breaker messages that will keep
+// failing until the server-side cool-down expires.
+export function isRetryableError(message: string): boolean {
+  return !/retrying in a few minutes|circuit breaker|marked unreachable/i.test(message)
+}
+
+export function mergeErrors(
+  list: Array<Record<string, string> | undefined>,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const errors of list) {
+    if (!errors) continue
+    for (const [name, message] of Object.entries(errors)) {
+      if (!(name in out)) out[name] = message
+    }
+  }
+  return out
 }
 
 export function errorSummary(errors?: Record<string, string>): string {

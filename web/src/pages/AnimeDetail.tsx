@@ -29,6 +29,7 @@ import { Poster } from '../components/AnimeCard'
 import { RelatedTitles } from '../components/RelatedTitles'
 import { Button, ErrorNote } from '../components/ui'
 import { api } from '../lib/api'
+import { hydrateItem, usableItem } from '../lib/hydrate'
 import {
   clearProgress,
   historyToEpisode,
@@ -47,10 +48,14 @@ import {
   cx,
   formatStatus,
   isDataProvider,
+  isKnownProvider,
+  isRetryableError,
   orderedProviders,
   plainText,
   providerMeta,
 } from '../lib/utils'
+import { toUnifiedResult } from '../lib/validate'
+import { NotFound } from './NotFound'
 
 type EpisodeView = 'grid' | 'list'
 type StatusFilter = 'all' | 'unwatched' | 'inprogress' | 'watched'
@@ -176,6 +181,7 @@ function EpisodeTile({
   progress,
   isNextUp,
   delay,
+  playDisabled,
   onPlay,
   onToggleWatched,
 }: {
@@ -183,11 +189,12 @@ function EpisodeTile({
   progress?: EpProgress
   isNextUp: boolean
   delay: number
+  playDisabled?: boolean
   onPlay: () => void
   onToggleWatched: () => void
 }) {
-  const [thumbFailed, setThumbFailed] = useState(false)
-  const showThumb = Boolean(ep.image) && !thumbFailed
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const showThumb = Boolean(ep.image) && failedSrc !== ep.image
   const watched = Boolean(progress?.watched)
   const pct = progress?.pct ?? 0
   const label = ep.title || `Episode ${ep.number}`
@@ -205,8 +212,10 @@ function EpisodeTile({
       <button
         type="button"
         onClick={onPlay}
+        disabled={playDisabled}
+        title={playDisabled ? 'No streaming source available' : undefined}
         aria-label={ep.title ? `Play episode ${ep.number}: ${ep.title}` : `Play episode ${ep.number}`}
-        className="relative flex w-full flex-col text-left"
+        className="relative flex w-full flex-col text-left disabled:cursor-not-allowed disabled:opacity-60"
       >
         <span className="relative block aspect-video w-full overflow-hidden bg-ink-900">
           {showThumb ? (
@@ -215,7 +224,7 @@ function EpisodeTile({
               alt=""
               aria-hidden
               loading="lazy"
-              onError={() => setThumbFailed(true)}
+              onError={() => setFailedSrc(ep.image ?? null)}
               className="absolute inset-0 h-full w-full object-cover transition duration-500 ease-settle group-hover:scale-[1.05]"
             />
           ) : (
@@ -313,6 +322,7 @@ function EpisodeRow({
   isNextUp,
   delay,
   bordered,
+  playDisabled,
   onPlay,
   onToggleWatched,
 }: {
@@ -321,11 +331,12 @@ function EpisodeRow({
   isNextUp: boolean
   delay: number
   bordered: boolean
+  playDisabled?: boolean
   onPlay: () => void
   onToggleWatched: () => void
 }) {
-  const [thumbFailed, setThumbFailed] = useState(false)
-  const showThumb = Boolean(ep.image) && !thumbFailed
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const showThumb = Boolean(ep.image) && failedSrc !== ep.image
   const watched = Boolean(progress?.watched)
   const pct = progress?.pct ?? 0
   const label = ep.title || `Episode ${ep.number}`
@@ -344,8 +355,10 @@ function EpisodeRow({
       <button
         type="button"
         onClick={onPlay}
+        disabled={playDisabled}
+        title={playDisabled ? 'No streaming source available' : undefined}
         aria-label={ep.title ? `Play episode ${ep.number}: ${ep.title}` : `Play episode ${ep.number}`}
-        className="relative flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 text-left sm:gap-3 sm:px-3.5"
+        className="relative flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60 sm:gap-3 sm:px-3.5"
       >
         {progress && (
           <span
@@ -364,7 +377,7 @@ function EpisodeRow({
               alt=""
               aria-hidden
               loading="lazy"
-              onError={() => setThumbFailed(true)}
+              onError={() => setFailedSrc(ep.image ?? null)}
               className="h-full w-full object-cover"
             />
           ) : (
@@ -468,6 +481,37 @@ function EpisodeSkeletons({ view }: { view: EpisodeView }) {
   )
 }
 
+const MATCH_TTL_MS = 5 * 60 * 1000
+const MATCH_CACHE_MAX = 100
+const matchCache = new Map<string, { at: number; promise: Promise<UnifiedResult | null> }>()
+
+// loadMatch shares one /api/match request per title across StrictMode double
+// effects and remounts; failures clear the entry so a later visit retries.
+function loadMatch(title: string): Promise<UnifiedResult | null> {
+  const now = Date.now()
+  const cached = matchCache.get(title)
+  if (cached && now - cached.at < MATCH_TTL_MS) return cached.promise
+  const entry: { at: number; promise: Promise<UnifiedResult | null> } = {
+    at: now,
+    promise: Promise.resolve(null),
+  }
+  entry.promise = api
+    .match(title, { providers: STREAMING_PROVIDERS })
+    .then((res) => res.match)
+    .catch((err: unknown) => {
+      if (matchCache.get(title) === entry) matchCache.delete(title)
+      throw err
+    })
+  matchCache.delete(title)
+  matchCache.set(title, entry)
+  while (matchCache.size > MATCH_CACHE_MAX) {
+    const oldest = matchCache.keys().next().value
+    if (oldest === undefined) break
+    matchCache.delete(oldest)
+  }
+  return entry.promise
+}
+
 export function AnimeDetail() {
   const { provider = '', id = '' } = useParams()
   const location = useLocation()
@@ -475,19 +519,35 @@ export function AnimeDetail() {
   const [searchParams, setSearchParams] = useSearchParams()
   const routeKey = `${provider}:${id}`
   const detailPath = `/anime/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`
+  const validProvider = isKnownProvider(provider)
   const dataOnly = isDataProvider(provider)
-  const stateItem = (location.state as { item?: UnifiedResult } | null)?.item
+  const stateItem = useMemo(() => {
+    const raw = (location.state as { item?: unknown } | null)?.item
+    const parsed = toUnifiedResult(raw)
+    if (!parsed) return undefined
+    const entry = parsed.providers[provider]
+    if (!entry || entry.id !== id) return undefined
+    return parsed
+  }, [location.state, provider, id])
 
-  // Direct URL visits (pasted links) carry no router state or saved meta. For
-  // data providers the id is numeric and their search resolves it by ID.
+  // Direct URL visits (pasted links) carry no router state or saved meta, so
+  // hydrate the title from history or a search-by-id lookup.
   const [hydratedState, setHydratedState] = useState<{ key: string; item: UnifiedResult } | null>(
     null,
   )
   const hydrated = hydratedState?.key === routeKey ? hydratedState.item : null
-  const item = useMemo<UnifiedResult | null>(
-    () => stateItem ?? loadAnimeMeta(provider, id) ?? hydrated,
-    [stateItem, provider, id, hydrated],
-  )
+  const [hydrateSettledKey, setHydrateSettledKey] = useState('')
+  const item = useMemo<UnifiedResult | null>(() => {
+    const candidates: Array<UnifiedResult | null> = [
+      stateItem ?? null,
+      loadAnimeMeta(provider, id),
+      hydrated,
+    ]
+    const usable = candidates.find((candidate) => usableItem(candidate, id))
+    if (usable) return usable
+    return candidates.find((candidate): candidate is UnifiedResult => candidate !== null) ?? null
+  }, [stateItem, provider, id, hydrated])
+  const hydrationPending = !item && hydrateSettledKey !== routeKey
 
   const [userTick, setUserTick] = useState(0)
 
@@ -501,6 +561,8 @@ export function AnimeDetail() {
   const result = item?.providers[provider]
   const slug = result?.slug
   const title = item?.title || result?.title || id
+  const displayTitle = title === id && hydrationPending ? 'Loading title…' : title
+  const episodeTitle = !hydrationPending && title !== id ? title : undefined
   const image = item?.image || result?.image
   const format = item?.format || result?.format || enriched?.format
   const status = item?.status || result?.status || enriched?.status
@@ -549,7 +611,13 @@ export function AnimeDetail() {
       ),
     [providerMap, provider],
   )
-  const sourcesLoading = dataOnly && Boolean(item) && matchPending
+  const hasAllStreaming = useMemo(
+    () => Boolean(item && STREAMING_PROVIDERS.every((name) => Boolean(item.providers[name]))),
+    [item],
+  )
+  const sourcesLoading = dataOnly && (item ? matchPending : hydrationPending)
+  const awaitingHydration = dataOnly && !item && hydrateSettledKey !== routeKey
+  const playDisabled = dataOnly && (sourcesLoading || tabs.length === 0)
 
   const [episodesState, setEpisodesState] = useState<{ key: string; list: Episode[] }>({
     key: '',
@@ -570,6 +638,7 @@ export function AnimeDetail() {
   const [watchlistTick, setWatchlistTick] = useState(0)
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const filterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevRouteRef = useRef(routeKey)
   const enrichedRef = useRef('')
 
@@ -582,6 +651,7 @@ export function AnimeDetail() {
       ? statusParam
       : 'all'
   const filter = searchParams.get('q') ?? ''
+  const [filterText, setFilterInput] = useState(filter)
   const pageRaw = Number(searchParams.get('page') ?? '1')
   const page = Number.isInteger(pageRaw) && pageRaw > 0 ? pageRaw : 1
   const rangeRaw = Number(searchParams.get('range') ?? '0')
@@ -650,16 +720,29 @@ export function AnimeDetail() {
 
   const orderedAsc = useMemo(() => [...episodes].sort((a, b) => a.number - b.number), [episodes])
   const startEpisode = orderedAsc[0]
-  const firstUnwatched = useMemo(
+  const firstInProgress = useMemo(
+    () => orderedAsc.find((ep) => progressByEp.get(ep.id)?.inProgress),
+    [orderedAsc, progressByEp],
+  )
+  const firstUntouched = useMemo(
     () => orderedAsc.find((ep) => !progressByEp.has(ep.id)),
     [orderedAsc, progressByEp],
   )
-  const continueEpisode = useMemo(
-    () => (history ? (episodes.find((ep) => ep.id === history.episodeId) ?? historyToEpisode(history)) : null),
-    [history, episodes],
-  )
+  const firstUnwatched = firstInProgress ?? firstUntouched
+  const continueEpisode = useMemo(() => {
+    if (!history) return null
+    const known = progressByEp.get(history.episodeId)
+    if (known?.watched) return null
+    if (!known) {
+      const raw = loadProgressMap(provider).get(history.episodeId)
+      if (raw && raw.duration > 0 && (raw.time / raw.duration) * 100 >= WATCHED_PCT) return null
+    }
+    return episodes.find((ep) => ep.id === history.episodeId) ?? historyToEpisode(history)
+  }, [history, episodes, progressByEp, provider])
   const nextUp = continueEpisode ?? firstUnwatched ?? startEpisode ?? undefined
   const isContinue = Boolean(continueEpisode)
+  const nextUpProgress = nextUp ? progressByEp.get(nextUp.id) : undefined
+  const nextUpResume = Boolean(nextUpProgress?.inProgress)
   const continuePct =
     history && history.duration > 0
       ? Math.min(100, Math.round((history.progress / history.duration) * 100))
@@ -675,6 +758,8 @@ export function AnimeDetail() {
   } else if (nextUp) {
     if (allWatched) {
       contextLabel = `All ${episodes.length} episodes watched — start over from episode ${nextUp.number}`
+    } else if (nextUpResume && nextUpProgress) {
+      contextLabel = `Up next · Episode ${nextUp.number} · ${nextUpProgress.pct}% watched`
     } else if (watchedCount > 0) {
       contextLabel = `Up next · ${watchedCount} of ${episodes.length} watched`
     } else {
@@ -685,7 +770,9 @@ export function AnimeDetail() {
   const stickyContext = continueEpisode
     ? `Episode ${continueEpisode.number}${continuePct !== null ? ` · ${continuePct}%` : ''}`
     : nextUp
-      ? `Up next · Episode ${nextUp.number}${watchedCount > 0 ? ` · ${watchedCount}/${episodes.length} watched` : ''}`
+      ? nextUpResume && nextUpProgress
+        ? `Episode ${nextUp.number} · ${nextUpProgress.pct}%`
+        : `Up next · Episode ${nextUp.number}${watchedCount > 0 ? ` · ${watchedCount}/${episodes.length} watched` : ''}`
       : ''
 
   const plainDescription = useMemo(() => plainText(description), [description])
@@ -723,29 +810,37 @@ export function AnimeDetail() {
   /* ---------------- effects ---------------- */
 
   useEffect(() => {
-    if (item || !dataOnly) return
+    if (!validProvider) return
+    if (usableItem(item, id)) {
+      setHydrateSettledKey(routeKey)
+      return
+    }
     const ctrl = new AbortController()
-    api
-      .search({ q: id, providers: provider }, ctrl.signal)
-      .then((res) => {
+    hydrateItem(provider, id, ctrl.signal)
+      .then((hit) => {
         if (ctrl.signal.aborted) return
-        const hit = res.results.find((r) => r.providers[provider])
-        if (hit) {
-          setHydratedState({
-            key: routeKey,
-            item: { ...hit, providers: { [provider]: hit.providers[provider] } },
-          })
-        }
+        if (hit) setHydratedState({ key: routeKey, item: hit })
       })
       .catch(() => {
         // No metadata — the page still renders with the raw id as title.
       })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setHydrateSettledKey(routeKey)
+      })
     return () => ctrl.abort()
-  }, [item, dataOnly, provider, id, routeKey])
+  }, [validProvider, item, provider, id, routeKey])
 
   useEffect(() => {
     if (stateItem) saveAnimeMeta(provider, id, stateItem)
   }, [stateItem, provider, id])
+
+  useEffect(() => {
+    setFilterInput(filter)
+  }, [filter])
+
+  useEffect(() => {
+    setJumpError(null)
+  }, [filter, statusFilter, validRange, desc])
 
   useEffect(() => {
     let alive = true
@@ -758,7 +853,7 @@ export function AnimeDetail() {
   }, [])
 
   useEffect(() => {
-    if (!item) return
+    if (!validProvider || !item) return
     const current = item.providers[provider]
     const missing = {
       description: !(item.description || current?.description),
@@ -772,12 +867,12 @@ export function AnimeDetail() {
     const query = item.title.trim()
     const key = item.normalizedTitle || titleKey(item.title)
     if (!query || !key || query === id || enrichedRef.current === key) return
-    enrichedRef.current = key
     const ctrl = new AbortController()
     api
       .search({ q: query, providers: 'anilist,jikan', perPage: 5 }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
+        enrichedRef.current = key
         const qk = titleKey(query)
         const hit = res.results.find((r) => {
           if (item.normalizedTitle && r.normalizedTitle === item.normalizedTitle) return true
@@ -817,18 +912,23 @@ export function AnimeDetail() {
   }, [item, provider, id])
 
   useEffect(() => {
-    if (!itemTitle) return
-    const ctrl = new AbortController()
-    api
-      .match(itemTitle, { providers: STREAMING_PROVIDERS }, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted) setMatchResult({ title: itemTitle, match: res.match })
+    if (!validProvider || !itemTitle) return
+    if (hasAllStreaming) {
+      setMatchResult({ title: itemTitle, match: null })
+      return
+    }
+    let active = true
+    loadMatch(itemTitle)
+      .then((match) => {
+        if (active) setMatchResult({ title: itemTitle, match })
       })
       .catch(() => {
-        if (!ctrl.signal.aborted) setMatchResult({ title: itemTitle, match: null })
+        if (active) setMatchResult({ title: itemTitle, match: null })
       })
-    return () => ctrl.abort()
-  }, [itemTitle])
+    return () => {
+      active = false
+    }
+  }, [validProvider, itemTitle, hasAllStreaming])
 
   useEffect(() => {
     if (!item || !dataOnly) return
@@ -848,12 +948,13 @@ export function AnimeDetail() {
   }, [item, dataOnly, metaItem, providerMap, navigate])
 
   useEffect(() => {
+    if (!validProvider || awaitingHydration) return
     const ctrl = new AbortController()
     setEpisodesLoading(true)
     setErrorState(null)
     setEpisodesState({ key: routeKey, list: [] })
     api
-      .episodes(provider, id, { slug, title }, ctrl.signal)
+      .episodes(provider, id, { slug, title: episodeTitle }, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setEpisodesState({ key: routeKey, list: res.episodes })
       })
@@ -864,7 +965,7 @@ export function AnimeDetail() {
         if (!ctrl.signal.aborted) setEpisodesLoading(false)
       })
     return () => ctrl.abort()
-  }, [provider, id, routeKey, slug, title, nonce])
+  }, [validProvider, awaitingHydration, provider, id, routeKey, slug, episodeTitle, nonce])
 
   useEffect(() => {
     const onScroll = () => setPastHero(window.scrollY > 320)
@@ -883,6 +984,9 @@ export function AnimeDetail() {
     setCopyState('idle')
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     copyTimerRef.current = null
+    if (filterTimerRef.current) clearTimeout(filterTimerRef.current)
+    filterTimerRef.current = null
+    setFilterInput('')
   }, [routeKey, setSearchParams, location.state])
 
   useEffect(() => {
@@ -903,6 +1007,7 @@ export function AnimeDetail() {
   useEffect(
     () => () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      if (filterTimerRef.current) clearTimeout(filterTimerRef.current)
     },
     [],
   )
@@ -923,14 +1028,33 @@ export function AnimeDetail() {
     )
   }
 
-  const setFilterText = (value: string) => {
-    patchParams({ q: value || null, page: null }, true)
+  const cancelFilterTimer = () => {
+    if (filterTimerRef.current) {
+      clearTimeout(filterTimerRef.current)
+      filterTimerRef.current = null
+    }
   }
 
-  const clearFilter = () => patchParams({ q: null, page: null }, true)
+  const setFilterText = (value: string) => {
+    setFilterInput(value)
+    cancelFilterTimer()
+    filterTimerRef.current = setTimeout(() => {
+      filterTimerRef.current = null
+      patchParams({ q: value || null, page: null }, true)
+    }, 250)
+  }
 
-  const clearAllFilters = () =>
+  const clearFilter = () => {
+    cancelFilterTimer()
+    setFilterInput('')
+    patchParams({ q: null, page: null }, true)
+  }
+
+  const clearAllFilters = () => {
+    cancelFilterTimer()
+    setFilterInput('')
     patchParams({ q: null, status: null, range: null, page: null }, true)
+  }
 
   const toggleSort = () => patchParams({ sort: desc ? null : 'desc', page: null })
 
@@ -1085,6 +1209,8 @@ export function AnimeDetail() {
 
   /* ---------------- render ---------------- */
 
+  if (!validProvider) return <NotFound />
+
   return (
     <>
       {pastHero && (
@@ -1104,11 +1230,11 @@ export function AnimeDetail() {
               className="flex min-w-0 flex-1 items-center gap-2.5 rounded-full"
             >
               <span className="h-9 w-9 shrink-0 overflow-hidden rounded-lg ring-1 ring-white/10">
-                <Poster src={image} alt="" title={title} />
+                <Poster src={image} alt="" title={displayTitle} />
               </span>
               <span className="min-w-0">
                 <span className="block truncate font-display text-sm font-semibold text-white">
-                  {title}
+                  {displayTitle}
                 </span>
                 {stickyContext && !dataOnly && (
                   <span className="block truncate text-[11px] text-mist-400">{stickyContext}</span>
@@ -1123,7 +1249,9 @@ export function AnimeDetail() {
               >
                 <Play className="h-3.5 w-3.5 translate-x-0.5 fill-current" />
                 <span className="hidden sm:inline">
-                  {isContinue ? `Continue ep ${nextUp.number}` : `Start ep ${nextUp.number}`}
+                  {isContinue || nextUpResume
+                    ? `Continue ep ${nextUp.number}`
+                    : `Start ep ${nextUp.number}`}
                 </span>
                 <span className="sm:hidden">Ep {nextUp.number}</span>
               </Button>
@@ -1170,7 +1298,7 @@ export function AnimeDetail() {
             </button>
           </div>
 
-          {!item && (
+          {!item && !hydrationPending && (
             <p className="mt-3 inline-flex items-center gap-2 rounded-full bg-white/[0.06] px-3 py-1 text-xs text-mist-200 ring-1 ring-white/15">
               Details for this title aren't saved — showing episodes from {provider}.
             </p>
@@ -1183,7 +1311,7 @@ export function AnimeDetail() {
                 className="absolute -inset-5 rounded-[2.2rem] bg-gradient-to-br from-iris-500/25 via-iris-400/10 to-transparent opacity-80 blur-2xl transition-opacity duration-500 ease-settle group-hover:opacity-100"
               />
               <div className="relative aspect-[2/3] overflow-hidden rounded-3xl bg-ink-800 shadow-[0_30px_70px_-20px_rgba(0,0,0,0.9)] ring-1 ring-white/10 transition duration-500 ease-settle group-hover:-translate-y-1 group-hover:shadow-[0_36px_80px_-18px_rgba(0,0,0,0.95)] group-hover:ring-white/25">
-                <Poster src={image} alt={title} title={title} />
+                <Poster src={image} alt={displayTitle} title={displayTitle} loading="eager" />
                 <div
                   aria-hidden
                   className="pointer-events-none absolute inset-0 rounded-3xl ring-1 ring-inset ring-white/10"
@@ -1193,7 +1321,7 @@ export function AnimeDetail() {
 
             <div className="min-w-0">
               <h1 className="animate-hero-in font-display text-3xl font-extrabold leading-[1.05] tracking-tight text-white drop-shadow-[0_4px_30px_rgba(0,0,0,0.55)] sm:text-4xl lg:text-5xl">
-                {title}
+                {displayTitle}
               </h1>
 
               <div
@@ -1283,7 +1411,7 @@ export function AnimeDetail() {
                       className="bg-gradient-to-r from-iris-300 via-iris-200 to-white text-ink-950 shadow-xl shadow-iris-500/20 hover:shadow-iris-400/30"
                     >
                       <Play className="h-4 w-4 translate-x-0.5 fill-current" />
-                      {isContinue
+                      {isContinue || nextUpResume
                         ? `Continue episode ${nextUp.number}`
                         : `Start episode ${nextUp.number}`}
                     </Button>
@@ -1291,23 +1419,25 @@ export function AnimeDetail() {
                     <div className="skeleton h-10 w-48 rounded-full" aria-hidden />
                   ) : null)}
 
-                <Button
-                  variant="secondary"
-                  size="md"
-                  aria-pressed={inList}
-                  onClick={toggleList}
-                  className={cx(
-                    inList &&
-                      'bg-mint-500/10 text-mint-200 ring-mint-400/25 hover:bg-mint-500/15',
-                  )}
-                >
-                  {inList ? (
-                    <BookmarkCheck className="h-4 w-4" />
-                  ) : (
-                    <Bookmark className="h-4 w-4" />
-                  )}
-                  {inList ? 'In list' : 'Add to list'}
-                </Button>
+                {!dataOnly && title !== id && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    aria-pressed={inList}
+                    onClick={toggleList}
+                    className={cx(
+                      inList &&
+                        'bg-mint-500/10 text-mint-200 ring-mint-400/25 hover:bg-mint-500/15',
+                    )}
+                  >
+                    {inList ? (
+                      <BookmarkCheck className="h-4 w-4" />
+                    ) : (
+                      <Bookmark className="h-4 w-4" />
+                    )}
+                    {inList ? 'In list' : 'Add to list'}
+                  </Button>
+                )}
 
                 <Button
                   variant="secondary"
@@ -1375,7 +1505,7 @@ export function AnimeDetail() {
                 {tabs.length > 0 ? (
                   <div
                     className="flex flex-wrap items-center gap-1 rounded-full bg-white/[0.03] p-1 ring-1 ring-white/5"
-                    role="tablist"
+                    role="group"
                     aria-label="Sources"
                   >
                     {tabs.map((name) => {
@@ -1385,8 +1515,7 @@ export function AnimeDetail() {
                         <button
                           key={name}
                           type="button"
-                          role="tab"
-                          aria-selected={active}
+                          aria-pressed={active}
                           disabled={!providerMap[name] && !active}
                           onClick={() => switchProvider(name)}
                           className={cx(
@@ -1460,16 +1589,16 @@ export function AnimeDetail() {
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-mist-500" />
                   <input
-                    value={filter}
+                    value={filterText}
                     onChange={(e) => setFilterText(e.target.value)}
                     placeholder="Find episode"
                     aria-label="Filter episodes"
                     className={cx(
                       'h-9 w-36 rounded-full bg-white/[0.06] pl-8 text-xs text-mist-100 outline-none ring-1 ring-white/10 transition duration-200 ease-settle placeholder:text-mist-500 focus:ring-iris-400/60 sm:w-48',
-                      filter ? 'pr-7' : 'pr-3',
+                      filterText ? 'pr-7' : 'pr-3',
                     )}
                   />
-                  {filter && (
+                  {filterText && (
                     <button
                       type="button"
                       onClick={clearFilter}
@@ -1624,7 +1753,10 @@ export function AnimeDetail() {
 
             <div className="mt-5">
               {error ? (
-                <ErrorNote message={error} onRetry={() => setNonce((n) => n + 1)} />
+                <ErrorNote
+                  message={error}
+                  onRetry={isRetryableError(error) ? () => setNonce((n) => n + 1) : undefined}
+                />
               ) : loading ? (
                 <>
                   <span role="status" className="sr-only">
@@ -1671,6 +1803,7 @@ export function AnimeDetail() {
                       progress={progressByEp.get(ep.id)}
                       isNextUp={nextUp?.id === ep.id}
                       delay={Math.min(i, 12) * 28}
+                      playDisabled={playDisabled}
                       onPlay={() => playEpisode(ep)}
                       onToggleWatched={() => toggleWatched(ep)}
                     />
@@ -1686,6 +1819,7 @@ export function AnimeDetail() {
                       isNextUp={nextUp?.id === ep.id}
                       delay={Math.min(i, 16) * 20}
                       bordered={i > 0}
+                      playDisabled={playDisabled}
                       onPlay={() => playEpisode(ep)}
                       onToggleWatched={() => toggleWatched(ep)}
                     />
@@ -1791,7 +1925,7 @@ export function AnimeDetail() {
 
         <p className="mt-6 text-xs text-mist-500">
           Not the right title?{' '}
-          <Link to="/search" className="text-iris-300 underline-offset-4 hover:underline">
+          <Link to="/search" className="text-iris-300 underline underline-offset-4 hover:text-white">
             Search for another
           </Link>
           .

@@ -11,14 +11,18 @@ export function Poster({
   alt,
   className,
   title,
+  loading = 'lazy',
 }: {
   src?: string
   alt: string
   className?: string
   title: string
+  loading?: 'lazy' | 'eager'
 }) {
-  const [failed, setFailed] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null)
+  const failed = failedSrc === src
+  const loaded = loadedSrc === src
   if (!src || failed) {
     return (
       <div
@@ -38,12 +42,12 @@ export function Poster({
       <img
         src={src}
         alt={alt}
-        loading="lazy"
+        loading={loading}
         ref={(el) => {
-          if (el?.complete && el.naturalWidth > 0) setLoaded(true)
+          if (el?.complete && el.naturalWidth > 0) setLoadedSrc(src)
         }}
-        onLoad={() => setLoaded(true)}
-        onError={() => setFailed(true)}
+        onLoad={() => setLoadedSrc(src)}
+        onError={() => setFailedSrc(src)}
         className={cx(
           'h-full w-full object-cover transition-opacity duration-500',
           loaded ? 'opacity-100' : 'opacity-0',
@@ -54,7 +58,14 @@ export function Poster({
   )
 }
 
-export function AnimeCard({ item }: { item: UnifiedResult }) {
+export function AnimeCard({
+  item,
+  titleAs = 'h3',
+}: {
+  item: UnifiedResult
+  titleAs?: 'h2' | 'h3'
+}) {
+  const Heading = titleAs
   const target = primaryProvider(item)
   if (!target) return null
   // anilist/jikan are data-only — never list them as watch sources unless
@@ -105,9 +116,9 @@ export function AnimeCard({ item }: { item: UnifiedResult }) {
       </div>
 
       <div className="mt-2.5 px-0.5">
-        <h3 className="line-clamp-2 font-display text-[15px] font-semibold leading-snug text-mist-100 transition duration-200 ease-settle group-hover:text-white">
+        <Heading className="line-clamp-2 font-display text-[15px] font-semibold leading-snug text-mist-100 transition duration-200 ease-settle group-hover:text-white">
           {item.title}
-        </h3>
+        </Heading>
         <p className="mt-1 flex items-center gap-2 text-xs text-mist-400">
           {item.year ? <span>{item.year}</span> : null}
           {item.year && item.status ? <span className="h-0.5 w-0.5 rounded-full bg-mist-500" /> : null}

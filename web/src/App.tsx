@@ -1,5 +1,6 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { Route, Routes } from 'react-router-dom'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { Layout } from './components/Layout'
 import { Home } from './pages/Home'
 import { Spinner } from './components/ui'
@@ -22,57 +23,72 @@ function PageFallback() {
   )
 }
 
+function RouteBoundary({ children }: { children: ReactNode }) {
+  return (
+    <ErrorBoundary>
+      <Suspense fallback={<PageFallback />}>{children}</Suspense>
+    </ErrorBoundary>
+  )
+}
+
 export default function App() {
   return (
     <Routes>
       <Route element={<Layout />}>
-        <Route index element={<Home />} />
+        <Route
+          index
+          element={
+            <RouteBoundary>
+              <Home />
+            </RouteBoundary>
+          }
+        />
         <Route
           path="search"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <SearchPage />
-            </Suspense>
+            </RouteBoundary>
           }
         />
         <Route
           path="discover"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <Discover />
-            </Suspense>
+            </RouteBoundary>
           }
         />
         <Route
           path="discover/:slug"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <Section />
-            </Suspense>
+            </RouteBoundary>
           }
         />
         <Route
           path="anime/:provider/:id"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <AnimeDetail />
-            </Suspense>
+            </RouteBoundary>
           }
         />
         <Route
           path="watch/:provider/:animeId/:episodeId"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <Watch />
-            </Suspense>
+            </RouteBoundary>
           }
         />
         <Route
           path="*"
           element={
-            <Suspense fallback={<PageFallback />}>
+            <RouteBoundary>
               <NotFound />
-            </Suspense>
+            </RouteBoundary>
           }
         />
       </Route>

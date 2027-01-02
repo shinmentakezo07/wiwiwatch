@@ -42,16 +42,6 @@ export interface CatalogPage extends UnifiedPage {
   section: string
 }
 
-export interface ProviderSearchPage {
-  provider?: string
-  results: SearchResult[]
-  page: number
-  perPage?: number
-  hasMore: boolean
-  total?: number
-  totalPages?: number
-}
-
 export interface Episode {
   number: number
   id: string

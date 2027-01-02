@@ -7,7 +7,7 @@ import { SourcePicker } from '../components/SourcePicker'
 import { ErrorNote, Button } from '../components/ui'
 import { loadSource, type CatalogSource } from '../lib/storage'
 import { useCatalogSection } from '../lib/useCatalog'
-import { errorSummary } from '../lib/utils'
+import { errorSummary, isRetryableError } from '../lib/utils'
 import { sectionMeta } from '../lib/sections'
 
 // A single catalog section as its own page: full grid, load more, and the
@@ -23,10 +23,10 @@ export function Section() {
   if (!meta) {
     return (
       <div className="mx-auto w-full max-w-[1440px] px-4 pb-16 pt-10 md:px-8">
-        <RowHeading title="Unknown section" />
+        <RowHeading title="Unknown section" as="h1" />
         <p className="text-sm text-mist-400">
           That catalog section does not exist.{' '}
-          <Link to="/discover" className="text-iris-300 underline-offset-2 hover:underline">
+          <Link to="/discover" className="text-iris-300 underline underline-offset-2 hover:text-white">
             Back to Discover
           </Link>
         </p>
@@ -63,9 +63,15 @@ export function Section() {
       </div>
 
       {error ? (
-        <ErrorNote message={`Could not load ${meta.title.toLowerCase()}: ${error}`} onRetry={reload} />
+        <ErrorNote
+          message={`Could not load ${meta.title.toLowerCase()}: ${error}`}
+          onRetry={isRetryableError(error) ? reload : undefined}
+        />
       ) : allFailed ? (
-        <ErrorNote message={`Providers failed — ${errorSummary(errors)}`} onRetry={reload} />
+        <ErrorNote
+          message={`Providers failed — ${errorSummary(errors)}`}
+          onRetry={errors && Object.values(errors).some(isRetryableError) ? reload : undefined}
+        />
       ) : (
         <>
           <div className="grid grid-cols-3 gap-4 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7">
@@ -77,7 +83,7 @@ export function Section() {
                     className="animate-fade-up"
                     style={{ animationDelay: `${Math.min(i, 11) * 35}ms` }}
                   >
-                    <AnimeCard item={item} />
+                    <AnimeCard item={item} titleAs="h2" />
                   </div>
                 ))}
             {loadingMore &&

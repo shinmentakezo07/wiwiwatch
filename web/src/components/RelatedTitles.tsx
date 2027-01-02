@@ -14,28 +14,35 @@ const SKELETON_COUNT = 6
 const RAIL_SECTION = 'popular'
 const RAIL_PROVIDER = 'anilist'
 const PER_PAGE = 50
+const POOL_TTL_MS = 10 * 60 * 1000
 
-// Catalog pool cache keyed by the normalized current title, holding the
-// in-flight or resolved request so re-renders and remounts don't refetch.
-const poolCache = new Map<string, Promise<UnifiedResult[]>>()
+// The popular pool request does not depend on the current title, so one
+// shared promise (with a TTL) serves every detail page. The promise is not
+// tied to any component's AbortSignal — callers ignore stale results with
+// their own active flag, so StrictMode cleanup never aborts a shared request.
+let poolCache: { at: number; promise: Promise<UnifiedResult[]> } | null = null
 
-function loadPool(key: string, signal: AbortSignal): Promise<UnifiedResult[]> {
-  const cached = poolCache.get(key)
-  if (cached) return cached
-  const request = api
-    .catalog(RAIL_SECTION, { page: 1, perPage: PER_PAGE, providers: RAIL_PROVIDER }, signal)
+function loadPool(): Promise<UnifiedResult[]> {
+  const now = Date.now()
+  if (poolCache && now - poolCache.at < POOL_TTL_MS) return poolCache.promise
+  const entry: { at: number; promise: Promise<UnifiedResult[]> } = {
+    at: now,
+    promise: Promise.resolve([]),
+  }
+  entry.promise = api
+    .catalog(RAIL_SECTION, { page: 1, perPage: PER_PAGE, providers: RAIL_PROVIDER })
     .then((page) => page.results)
     .catch((err: unknown) => {
-      poolCache.delete(key)
+      if (poolCache === entry) poolCache = null
       throw err
     })
-  poolCache.set(key, request)
-  return request
+  poolCache = entry
+  return entry.promise
 }
 
 // RelatedTitles renders a "More like this" rail ranked from the AniList
-// popular catalog. It renders nothing when there is no current title, when
-// the pool fails to load, or when no candidate shares a genre.
+// popular catalog. It renders nothing when there is no current title, no
+// genre to match on, the pool fails to load, or no candidate shares a genre.
 export function RelatedTitles({
   item,
   genres,
@@ -45,13 +52,14 @@ export function RelatedTitles({
 }) {
   const title = item?.title?.trim() ?? ''
   const key = normalizeTitle(title)
+  const effectiveGenres = genres?.length ? genres : item?.genres
+  const hasGenres = Boolean(effectiveGenres && effectiveGenres.length > 0)
   const [pool, setPool] = useState<{ key: string; items: UnifiedResult[] | null } | null>(null)
 
   useEffect(() => {
-    if (!key) return
-    const ctrl = new AbortController()
+    if (!key || !hasGenres) return
     let active = true
-    loadPool(key, ctrl.signal)
+    loadPool()
       .then((results) => {
         if (active) setPool({ key, items: results })
       })
@@ -60,15 +68,24 @@ export function RelatedTitles({
       })
     return () => {
       active = false
-      ctrl.abort()
     }
-  }, [key])
+  }, [key, hasGenres])
 
   const settled = pool?.key === key
   const related = useMemo(() => {
-    if (!item || !key || !settled || !pool?.items) return []
-    return rankRelated({ title: item.title, genres: genres ?? item.genres }, pool.items, LIMIT)
-  }, [item, genres, key, settled, pool])
+    if (!item || !key || !settled || !pool?.items || !effectiveGenres?.length) return []
+    const aliases = Object.values(item.providers).map((provider) => provider.title)
+    return rankRelated(
+      {
+        title: item.title,
+        normalizedTitle: item.normalizedTitle,
+        aliases,
+        genres: effectiveGenres,
+      },
+      pool.items,
+      LIMIT,
+    )
+  }, [item, effectiveGenres, key, settled, pool])
 
   const cards = useMemo(
     () =>
@@ -79,7 +96,7 @@ export function RelatedTitles({
     [related],
   )
 
-  if (!item || !title || !key) return null
+  if (!item || !title || !key || !hasGenres) return null
 
   if (settled && cards.length === 0) return null
 

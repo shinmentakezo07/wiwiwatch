@@ -3,10 +3,10 @@ import { useSearchParams } from 'react-router-dom'
 import { Search as SearchIcon } from 'lucide-react'
 import { AnimeCard } from '../components/AnimeCard'
 import { Button, ErrorNote, Skeleton } from '../components/ui'
-import { api } from '../lib/api'
+import { api, loadProviders } from '../lib/api'
 import { loadRecents, rememberSearch, userReady } from '../lib/storage'
 import type { ProviderInfo, UnifiedResult } from '../lib/types'
-import { cx, errorSummary, providerMeta } from '../lib/utils'
+import { cx, errorSummary, isRetryableError, providerMeta } from '../lib/utils'
 
 const PER_PAGE = 24
 const SUGGESTIONS = ['one piece', 'jujutsu kaisen', 'attack on titan', 'naruto', 'bleach', 'solo leveling']
@@ -20,28 +20,42 @@ export function SearchPage() {
   const [items, setItems] = useState<UnifiedResult[]>([])
   const [page, setPage] = useState(0)
   const [hasMore, setHasMore] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(() => q.length > 0)
   const [loadingMore, setLoadingMore] = useState(false)
   const [errors, setErrors] = useState<Record<string, string> | undefined>()
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
   const [recents, setRecents] = useState<string[]>(() => loadRecents())
   const seen = useRef<Set<string>>(new Set())
+  const generation = useRef(0)
+  const moreAbort = useRef<AbortController | null>(null)
+  const requestKey = `${q}\0${provider}\0${nonce}`
+  const requestKeyRef = useRef(requestKey)
+  requestKeyRef.current = requestKey
 
   // Recents live server-side now; re-read once hydration lands.
   useEffect(() => {
-    userReady().then(() => setRecents(loadRecents()))
+    let alive = true
+    userReady().then(() => {
+      if (alive) setRecents(loadRecents())
+    })
+    return () => {
+      alive = false
+    }
   }, [])
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    api
-      .providers(ctrl.signal)
-      .then(setProviders)
+    let alive = true
+    loadProviders()
+      .then((list) => {
+        if (alive) setProviders(list)
+      })
       .catch(() => {
         // Filter chips fall back to "All providers" if this fails.
       })
-    return () => ctrl.abort()
+    return () => {
+      alive = false
+    }
   }, [])
 
   useEffect(() => {
@@ -50,6 +64,10 @@ export function SearchPage() {
   }, [q])
 
   useEffect(() => {
+    generation.current += 1
+    moreAbort.current?.abort()
+    moreAbort.current = null
+    setLoadingMore(false)
     if (!q) {
       setItems([])
       setLoading(false)
@@ -94,22 +112,39 @@ export function SearchPage() {
     return () => ctrl.abort()
   }, [q, provider, nonce])
 
+  useEffect(
+    () => () => {
+      moreAbort.current?.abort()
+    },
+    [],
+  )
+
   const loadMore = useCallback(() => {
     if (!q || loading || loadingMore || !hasMore) return
+    const gen = generation.current
+    const key = requestKeyRef.current
     const next = page + 1
+    const ctrl = new AbortController()
+    moreAbort.current?.abort()
+    moreAbort.current = ctrl
     setLoadingMore(true)
     api
-      .search({
-        q,
-        providers: provider === 'all' ? undefined : provider,
-        page: next,
-        perPage: PER_PAGE,
-      })
+      .search(
+        {
+          q,
+          providers: provider === 'all' ? undefined : provider,
+          page: next,
+          perPage: PER_PAGE,
+        },
+        ctrl.signal,
+      )
       .then((res) => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
         const fresh = res.results.filter((r) => {
-          const key = r.normalizedTitle || r.title
-          if (seen.current.has(key)) return false
-          seen.current.add(key)
+          const itemKey = r.normalizedTitle || r.title
+          if (seen.current.has(itemKey)) return false
+          seen.current.add(itemKey)
           return true
         })
         setItems((prev) => [...prev, ...fresh])
@@ -117,8 +152,17 @@ export function SearchPage() {
         setPage(next)
         setErrors(res.errors)
       })
-      .catch((e: Error) => setErrors((prev) => ({ ...prev, page: e.message })))
-      .finally(() => setLoadingMore(false))
+      .catch((e: Error) => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
+        setErrors((prev) => ({ ...prev, page: e.message }))
+      })
+      .finally(() => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
+        if (moreAbort.current === ctrl) moreAbort.current = null
+        setLoadingMore(false)
+      })
   }, [q, provider, loading, loadingMore, hasMore, page])
 
   const setProvider = (name: string) => {
@@ -138,9 +182,10 @@ export function SearchPage() {
   const allFailed = !loading && !error && items.length === 0 && !!errors && Object.keys(errors).length > 0
   const partialErrors = items.length > 0 && errors && Object.keys(errors).length > 0
   const activeProviderName = useMemo(
-    () => (provider === 'all' ? null : (providerMeta(provider).label ?? provider)),
+    () => (provider === 'all' ? null : providerMeta(provider).label),
     [provider],
   )
+  const retryable = !errors || Object.values(errors).some(isRetryableError)
 
   return (
     <div className="mx-auto w-full max-w-[1440px] px-4 pb-16 pt-8 md:px-8">
@@ -163,6 +208,7 @@ export function SearchPage() {
         <button
           type="button"
           onClick={() => setProvider('all')}
+          aria-pressed={provider === 'all'}
           className={cx(
             'shrink-0 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
             provider === 'all'
@@ -177,6 +223,7 @@ export function SearchPage() {
             key={p.name}
             type="button"
             onClick={() => setProvider(p.name)}
+            aria-pressed={provider === p.name}
             className={cx(
               'inline-flex shrink-0 items-center gap-2 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
               provider === p.name
@@ -231,9 +278,15 @@ export function SearchPage() {
             )}
           </div>
         ) : error ? (
-          <ErrorNote message={`Search failed: ${error}`} onRetry={() => setNonce((n) => n + 1)} />
+          <ErrorNote
+            message={`Search failed: ${error}`}
+            onRetry={isRetryableError(error) ? () => setNonce((n) => n + 1) : undefined}
+          />
         ) : allFailed ? (
-          <ErrorNote message={`Every source failed — ${errorSummary(errors)}`} onRetry={() => setNonce((n) => n + 1)} />
+          <ErrorNote
+            message={`Every source failed — ${errorSummary(errors)}`}
+            onRetry={retryable ? () => setNonce((n) => n + 1) : undefined}
+          />
         ) : loading ? (
           <div className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {Array.from({ length: 12 }).map((_, i) => (
@@ -267,7 +320,7 @@ export function SearchPage() {
                   className="animate-fade-up"
                   style={{ animationDelay: `${Math.min(i, 11) * 35}ms` }}
                 >
-                  <AnimeCard item={item} />
+                  <AnimeCard item={item} titleAs="h2" />
                 </div>
               ))}
             </div>

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Flame, Play, Search, X } from 'lucide-react'
+import { Flame, Pause, Play, Search, X } from 'lucide-react'
 import { AnimeRow, CatalogRow, RowHeading } from '../components/AnimeRow'
 import {
   Carousel,
@@ -11,7 +11,7 @@ import {
 } from '../components/carousel'
 import { Poster } from '../components/AnimeCard'
 import { SourcePicker } from '../components/SourcePicker'
-import { buttonVariants, Skeleton } from '../components/ui'
+import { buttonVariants, ErrorNote, Skeleton } from '../components/ui'
 import { useCatalogSection, type CatalogState } from '../lib/useCatalog'
 import {
   historyToEpisode,
@@ -30,6 +30,7 @@ import {
   errorSummary,
   formatStatus,
   isDataProvider,
+  mergeErrors,
   orderedProviders,
   plainText,
   primaryProvider,
@@ -46,7 +47,10 @@ function Hero({ state }: { state: CatalogState }) {
   const { items, loading, error, errors } = state
   const featured = useMemo(() => items.filter((i) => i.image).slice(0, 5), [items])
   const [idx, setIdx] = useState(0)
-  const [paused, setPaused] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focusWithin, setFocusWithin] = useState(false)
+  const [userPaused, setUserPaused] = useState(false)
+  const paused = hovered || focusWithin || userPaused
   const count = featured.length
 
   useEffect(() => {
@@ -68,8 +72,13 @@ function Hero({ state }: { state: CatalogState }) {
   return (
     <section
       className="grain relative overflow-hidden border-b border-white/5"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocusCapture={() => setFocusWithin(true)}
+      onBlurCapture={(e) => {
+        const next = e.relatedTarget instanceof Node ? e.relatedTarget : null
+        if (!e.currentTarget.contains(next)) setFocusWithin(false)
+      }}
     >
       {hero?.image && (
         <>
@@ -185,7 +194,7 @@ function Hero({ state }: { state: CatalogState }) {
               {count > 1 && (
                 <div
                   className="mt-8 flex animate-fade-up items-center gap-1.5"
-                  role="tablist"
+                  role="group"
                   aria-label="Featured titles"
                   style={{ animationDelay: '380ms' }}
                 >
@@ -193,26 +202,44 @@ function Hero({ state }: { state: CatalogState }) {
                     <button
                       key={item.normalizedTitle}
                       type="button"
-                      role="tab"
-                      aria-selected={i === idx}
                       aria-label={`Show ${item.title}`}
+                      aria-current={i === idx ? 'true' : undefined}
                       onClick={() => setIdx(i)}
-                      className={cx(
-                        'relative h-1.5 overflow-hidden rounded-full transition-all duration-300 ease-settle',
-                        i === idx ? 'w-10 bg-white/15' : 'w-4 bg-white/20 hover:bg-white/40',
-                      )}
+                      className="group/dot flex h-6 min-w-6 items-center justify-center px-0.5"
                     >
-                      {i === idx && !paused && (
-                        <span
-                          key={idx}
-                          className="absolute inset-y-0 left-0 animate-dot-progress rounded-full bg-white"
-                        />
-                      )}
+                      <span
+                        className={cx(
+                          'relative block h-1.5 overflow-hidden rounded-full transition-all duration-300 ease-settle',
+                          i === idx
+                            ? 'w-10 bg-white/15'
+                            : 'w-4 bg-white/20 group-hover/dot:bg-white/40',
+                        )}
+                      >
+                        {i === idx && !paused && (
+                          <span
+                            key={idx}
+                            className="absolute inset-y-0 left-0 animate-dot-progress rounded-full bg-white"
+                          />
+                        )}
+                      </span>
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() => setUserPaused((v) => !v)}
+                    aria-label={userPaused ? 'Resume featured rotation' : 'Pause featured rotation'}
+                    aria-pressed={userPaused}
+                    className="ml-1 flex h-6 w-6 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle hover:bg-white/10 hover:text-white"
+                  >
+                    {userPaused ? (
+                      <Play className="h-3 w-3" />
+                    ) : (
+                      <Pause className="h-3 w-3" />
+                    )}
+                  </button>
                   <span className="ml-2 font-display text-xs font-semibold tabular-nums text-mist-500">
                     {String(idx + 1).padStart(2, '0')}
-                    <span className="mx-1 text-mist-500/50">/</span>
+                    <span className="mx-1 text-mist-500">/</span>
                     {String(count).padStart(2, '0')}
                   </span>
                 </div>
@@ -242,6 +269,7 @@ function Hero({ state }: { state: CatalogState }) {
                   src={hero.image}
                   alt={hero.title}
                   title={hero.title}
+                  loading="eager"
                   className="transition-transform duration-500 ease-settle group-hover:scale-105"
                 />
               </div>
@@ -359,10 +387,44 @@ function ContinueRow() {
   )
 }
 
+interface RowError {
+  error: string | null
+  errors?: Record<string, string>
+}
+
 export function Home() {
   const [source, setSource] = useState<CatalogSource>(loadSource())
+  const [rowErrors, setRowErrors] = useState<Record<string, RowError>>({})
   const providers = source || undefined
   const trending = useCatalogSection('trending', providers)
+
+  const reportErrors = useCallback(
+    (section: string, error: string | null, errors?: Record<string, string>) => {
+      setRowErrors((prev) => {
+        const existing = prev[section]
+        if (existing && existing.error === error && existing.errors === errors) return prev
+        if (!error && (!errors || Object.keys(errors).length === 0)) {
+          if (!existing) return prev
+          const next = { ...prev }
+          delete next[section]
+          return next
+        }
+        return { ...prev, [section]: { error, errors } }
+      })
+    },
+    [],
+  )
+
+  const { firstError, mergedErrors } = useMemo(() => {
+    let first: string | null = null
+    const list: Array<Record<string, string> | undefined> = []
+    for (const row of Object.values(rowErrors)) {
+      if (row.error && !first) first = row.error
+      list.push(row.errors)
+    }
+    return { firstError: first, mergedErrors: mergeErrors(list) }
+  }, [rowErrors])
+  const hasErrors = Boolean(firstError) || Object.keys(mergedErrors).length > 0
 
   return (
     <>
@@ -372,12 +434,51 @@ export function Home() {
         <div className="flex justify-end">
           <SourcePicker value={source} onChange={setSource} />
         </div>
-        <CatalogRow title="Trending now" state={trending} id="trending" />
-        <AnimeRow title="Most popular" section="popular" providers={providers} />
-        <AnimeRow title="Latest episodes" section="latest" providers={providers} />
-        <AnimeRow title="New releases" section="new" providers={providers} />
-        <AnimeRow title="Upcoming" section="upcoming" providers={providers} />
-        <AnimeRow title="Top rated" section="top" providers={providers} />
+        {hasErrors && (
+          <ErrorNote
+            message={
+              firstError
+                ? `Some catalog rows could not load: ${firstError}`
+                : `Some sources are unavailable right now — ${errorSummary(mergedErrors)}`
+            }
+          />
+        )}
+        <CatalogRow title="Trending now" state={trending} id="trending" suppressErrors />
+        <AnimeRow
+          title="Most popular"
+          section="popular"
+          providers={providers}
+          suppressErrors
+          onErrors={reportErrors}
+        />
+        <AnimeRow
+          title="Latest episodes"
+          section="latest"
+          providers={providers}
+          suppressErrors
+          onErrors={reportErrors}
+        />
+        <AnimeRow
+          title="New releases"
+          section="new"
+          providers={providers}
+          suppressErrors
+          onErrors={reportErrors}
+        />
+        <AnimeRow
+          title="Upcoming"
+          section="upcoming"
+          providers={providers}
+          suppressErrors
+          onErrors={reportErrors}
+        />
+        <AnimeRow
+          title="Top rated"
+          section="top"
+          providers={providers}
+          suppressErrors
+          onErrors={reportErrors}
+        />
       </div>
     </>
   )

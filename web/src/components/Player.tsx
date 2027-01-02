@@ -6,6 +6,15 @@ import type { Server, StreamSource } from '../lib/types'
 
 type Phase = 'resolving' | 'loading' | 'playing' | 'buffering' | 'paused' | 'ready' | 'embed'
 
+function isHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'http:' || u.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 interface PlayerProps {
   provider: string
   server: Server
@@ -40,6 +49,7 @@ export function Player({
   const [notice, setNotice] = useState('')
 
   const resumeAtRef = useRef(resumeAt ?? 0)
+  const applyResumeRef = useRef<(() => void) | null>(null)
   const onProgressRef = useRef(onProgress)
   const onEndedRef = useRef(onEnded)
   const onFailRef = useRef(onFail)
@@ -48,6 +58,7 @@ export function Player({
 
   useEffect(() => {
     resumeAtRef.current = resumeAt ?? 0
+    if ((resumeAt ?? 0) > 5) applyResumeRef.current?.()
   }, [resumeAt])
   useEffect(() => {
     onProgressRef.current = onProgress
@@ -69,16 +80,20 @@ export function Player({
       .stream(provider, server, ctrl.signal)
       .then((src) => {
         if (ctrl.signal.aborted) return
-        if (!src.source && src.error) {
-          onFailRef.current(src.error)
+        if (src.type === 'error') {
+          onFailRef.current(src.error || 'no playable source')
           return
         }
         if (src.type === 'embed' || !src.source) {
           const url = src.embed || server.url
-          if (!url) {
-            onFailRef.current('no playable source')
+          if (!url || !isHttpUrl(url)) {
+            onFailRef.current(src.error || 'no playable source')
             return
           }
+          // A resolver failure still leaves a valid embed URL: play the
+          // iframe and surface the resolver error as a notice instead of
+          // failing the whole server.
+          if (src.error) setNotice(src.error)
           setEmbedUrl(url)
           setPhase('embed')
           return
@@ -102,18 +117,33 @@ export function Player({
     let started = false
     let resumeDone = false
     let lastSaved = 0
+    // Capture the callback for this stream so a teardown after navigating to
+    // another episode still reports the old episode's final position.
+    const report = onProgressRef.current
 
     const fail = (reason: string) => {
       if (!disposed) onFailRef.current(reason)
     }
 
     const applyResume = () => {
+      if (resumeDone) return
       const at = resumeAtRef.current
-      if (resumeDone || at <= 5) return
-      if (Number.isFinite(v.duration) && v.duration > 0) {
-        if (at < v.duration - 10) v.currentTime = at
+      if (at <= 5) return
+      if (!Number.isFinite(v.duration) || v.duration <= 0) return
+      if (v.currentTime > 1) {
         resumeDone = true
+        return
       }
+      if (at < v.duration - 10) v.currentTime = at
+      resumeDone = true
+    }
+    applyResumeRef.current = applyResume
+
+    const reportProgress = (time: number, duration: number) => {
+      if (!Number.isFinite(time) || time <= 1) return
+      const dur = Number.isFinite(duration) && duration > 0 ? duration : 0
+      lastSaved = Date.now()
+      report?.(time, dur)
     }
 
     const tryPlay = () => {
@@ -145,11 +175,14 @@ export function Player({
       if (!v.ended && v.currentTime > 0) {
         setPhase('paused')
         onPlayingChangeRef.current?.(false)
+        reportProgress(v.currentTime, v.duration)
       }
     }
     const onEndedEvent = () => {
       setPhase('paused')
       onPlayingChangeRef.current?.(false)
+      const end = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : v.currentTime
+      reportProgress(end, end)
       onEndedRef.current?.()
     }
     const onMeta = () => start()
@@ -216,6 +249,8 @@ export function Player({
 
     return () => {
       disposed = true
+      if (applyResumeRef.current === applyResume) applyResumeRef.current = null
+      reportProgress(v.currentTime, v.duration)
       v.removeEventListener('playing', onPlaying)
       v.removeEventListener('waiting', onWaiting)
       v.removeEventListener('pause', onPause)
@@ -357,7 +392,9 @@ export function Player({
             </span>
           </span>
           <span className="relative text-center">
-            <span className="block font-display text-base font-bold text-white">Press to play</span>
+            <span className="block font-display text-base font-bold text-white">
+              Ready — press play
+            </span>
             <span className="mt-0.5 hidden text-xs text-mist-300 sm:block">
               Your browser paused autoplay — start when you're ready
             </span>

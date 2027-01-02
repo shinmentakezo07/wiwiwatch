@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
+  Bookmark,
+  BookmarkCheck,
   Check,
   ChevronDown,
   ChevronUp,
@@ -19,20 +21,34 @@ import { Poster } from '../components/AnimeCard'
 import { Player } from '../components/Player'
 import { Button, ErrorNote, Spinner } from '../components/ui'
 import { api } from '../lib/api'
+import { hydrateItem, usableItem } from '../lib/hydrate'
 import {
   getProgress,
+  inWatchlist,
   loadAnimeMeta,
   loadAutoplayNext,
+  loadHistory,
   loadProgressMap,
   loadWatchSnapshot,
+  saveAnimeMeta,
   saveAutoplayNext,
   saveProgress,
   saveWatchSnapshot,
+  toggleWatchlist,
   upsertHistory,
   userReady,
 } from '../lib/storage'
 import type { Episode, Server, UnifiedResult } from '../lib/types'
-import { cx, formatStatus, isDataProvider, providerMeta } from '../lib/utils'
+import {
+  cx,
+  formatStatus,
+  isDataProvider,
+  isKnownProvider,
+  isRetryableError,
+  providerMeta,
+} from '../lib/utils'
+import { isRecord, toEpisode, toUnifiedResult } from '../lib/validate'
+import { NotFound } from './NotFound'
 
 interface WatchState {
   item?: UnifiedResult
@@ -75,8 +91,8 @@ function EpisodeThumb({
   active: boolean
   pct?: number
 }) {
-  const [failed, setFailed] = useState(false)
-  const show = Boolean(ep.image) && !failed
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const show = Boolean(ep.image) && failedSrc !== ep.image
   return (
     <span
       className={cx(
@@ -90,7 +106,7 @@ function EpisodeThumb({
           alt=""
           aria-hidden
           loading="lazy"
-          onError={() => setFailed(true)}
+          onError={() => setFailedSrc(ep.image ?? null)}
           className="h-full w-full object-cover"
         />
       ) : (
@@ -115,18 +131,75 @@ export function Watch() {
   const { provider = '', animeId = '', episodeId = '' } = useParams()
   const location = useLocation()
   const navigate = useNavigate()
-  const routeState = (location.state as WatchState | null) ?? null
+  const rawState = location.state as unknown
+  const routeState = useMemo<WatchState | null>(() => {
+    if (!isRecord(rawState)) return null
+    const out: WatchState = {}
+    const routeItem = toUnifiedResult(rawState.item)
+    if (!routeItem) return null
+    const entry = routeItem.providers[provider]
+    if (!entry || entry.id !== animeId) return null
+    out.item = routeItem
+    const routeEpisode = toEpisode(rawState.episode)
+    if (routeEpisode) out.episode = routeEpisode
+    if (Array.isArray(rawState.episodes)) {
+      const eps = rawState.episodes
+        .map(toEpisode)
+        .filter((ep): ep is Episode => ep !== null)
+      if (eps.length > 0) out.episodes = eps
+    }
+    return out
+  }, [rawState, provider, animeId])
   const snapshotKey = `${provider}:${animeId}:${episodeId}`
   const episodesKey = `${provider}:${animeId}`
+  const hydrateKey = episodesKey
   const detailLink = `/anime/${encodeURIComponent(provider)}/${encodeURIComponent(animeId)}`
+  const validProvider = isKnownProvider(provider)
 
   const snapshot = useMemo(() => loadWatchSnapshot(snapshotKey), [snapshotKey])
   const routeItem = routeState?.item
-  const item = useMemo<UnifiedResult | undefined>(
-    () => routeItem ?? loadAnimeMeta(provider, animeId) ?? snapshot?.item ?? undefined,
-    [routeItem, provider, animeId, snapshot],
+  const [hydratedState, setHydratedState] = useState<{ key: string; item: UnifiedResult } | null>(
+    null,
   )
+  const hydrated = hydratedState?.key === hydrateKey ? hydratedState.item : undefined
+  const [hydrateSettledKey, setHydrateSettledKey] = useState('')
+  const item = useMemo<UnifiedResult | undefined>(() => {
+    const candidates = [routeItem, loadAnimeMeta(provider, animeId), snapshot?.item, hydrated]
+    return (
+      candidates.find((candidate) => usableItem(candidate, animeId)) ??
+      candidates.find((candidate): candidate is UnifiedResult => candidate != null) ??
+      undefined
+    )
+  }, [routeItem, provider, animeId, snapshot, hydrated])
+  const hydrationPending = !usableItem(item, animeId) && hydrateSettledKey !== hydrateKey
   const slug = item?.providers[provider]?.slug
+  const knownTitle = item?.title && item.title !== animeId ? item.title : ''
+
+  // Direct URL visits (pasted links) carry no router state or saved meta, so
+  // hydrate the title from history or a search-by-id lookup.
+  useEffect(() => {
+    if (!validProvider) return
+    if (usableItem(item, animeId)) {
+      setHydrateSettledKey(hydrateKey)
+      return
+    }
+    const ctrl = new AbortController()
+    hydrateItem(provider, animeId, ctrl.signal)
+      .then((hit) => {
+        if (ctrl.signal.aborted) return
+        if (hit) {
+          setHydratedState({ key: hydrateKey, item: hit })
+          saveAnimeMeta(provider, animeId, hit)
+        }
+      })
+      .catch(() => {
+        // No metadata — the page still renders the episode list.
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setHydrateSettledKey(hydrateKey)
+      })
+    return () => ctrl.abort()
+  }, [validProvider, item, provider, animeId, hydrateKey])
 
   // Metadata providers (anilist/jikan) can't play: bounce to the detail page,
   // which jumps to the first streaming source carrying the title.
@@ -137,18 +210,19 @@ export function Watch() {
   }, [dataOnly, detailLink, navigate, item])
 
   /* ---------------- episodes ---------------- */
-  const [episodes, setEpisodes] = useState<Episode[]>(
-    () => routeState?.episodes ?? snapshot?.episodes ?? [],
-  )
+  const initialEpisodes = routeState?.episodes ?? snapshot?.episodes
+  const [episodes, setEpisodes] = useState<Episode[]>(() => initialEpisodes ?? [])
   const [episodesFor, setEpisodesFor] = useState<string>(() =>
-    (routeState?.episodes ?? snapshot?.episodes)?.length ? episodesKey : '',
+    initialEpisodes?.length ? episodesKey : '',
   )
-  const [episodesLoading, setEpisodesLoading] = useState(false)
+  const [episodesLoading, setEpisodesLoading] = useState(
+    () => !(initialEpisodes && initialEpisodes.length > 0),
+  )
   const [episodesError, setEpisodesError] = useState<string | null>(null)
   const [episodesNonce, setEpisodesNonce] = useState(0)
 
   useEffect(() => {
-    if (episodesFor === episodesKey || dataOnly) return
+    if (!validProvider || episodesFor === episodesKey || dataOnly) return
     const fromState = routeState?.episodes ?? snapshot?.episodes
     if (fromState && fromState.length > 0) {
       setEpisodes(fromState)
@@ -159,7 +233,7 @@ export function Watch() {
     setEpisodesLoading(true)
     setEpisodesError(null)
     api
-      .episodes(provider, animeId, { slug, title: item?.title }, ctrl.signal)
+      .episodes(provider, animeId, { slug, title: knownTitle || undefined }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
         setEpisodes(res.episodes)
@@ -172,7 +246,19 @@ export function Watch() {
         if (!ctrl.signal.aborted) setEpisodesLoading(false)
       })
     return () => ctrl.abort()
-  }, [episodesKey, episodesFor, provider, animeId, slug, routeState, snapshot, episodesNonce])
+  }, [
+    validProvider,
+    episodesKey,
+    episodesFor,
+    provider,
+    animeId,
+    slug,
+    knownTitle,
+    dataOnly,
+    routeState,
+    snapshot,
+    episodesNonce,
+  ])
 
   const episode = useMemo<Episode>(() => {
     if (episodesFor === episodesKey) {
@@ -212,7 +298,7 @@ export function Watch() {
   const triesRef = useRef(0)
 
   useEffect(() => {
-    if (dataOnly) return
+    if (dataOnly || !validProvider) return
     const ctrl = new AbortController()
     setServers([])
     setServersFor('')
@@ -243,7 +329,7 @@ export function Watch() {
         if (!ctrl.signal.aborted) setServersLoading(false)
       })
     return () => ctrl.abort()
-  }, [provider, episodeId, serversNonce])
+  }, [validProvider, provider, episodeId, serversNonce])
 
   const serverReady =
     serversFor === episodeId && servers.length > 0 && Boolean(servers[activeIdx])
@@ -263,7 +349,7 @@ export function Watch() {
   const handleFail = useCallback(
     (reason: string) => {
       const nextIdx = servers.findIndex((_, i) => !triedRef.current.has(i))
-      if (nextIdx === -1 || triesRef.current >= 4) {
+      if (nextIdx === -1 || triesRef.current >= 3) {
         setFallbackNote(null)
         setIsPlaying(false)
         setFailure(reason)
@@ -342,14 +428,21 @@ export function Watch() {
       setProgressState({ key: snapshotKey, time, duration })
       const it = itemRef.current
       const ep = episodeRef.current
+      const existing = loadHistory().find(
+        (entry) => entry.provider === provider && entry.animeId === animeId,
+      )
+      const showTitle = it?.title && it.title !== animeId ? it.title : existing?.title
+      // Never poison history with a raw id or the episode title; wait until
+      // the show title and episode number are known.
+      if (!showTitle || ep.number <= 0) return
       upsertHistory({
         provider,
         animeId,
-        title: it?.title ?? ep.title,
-        image: it?.image,
+        title: showTitle,
+        image: it?.image ?? existing?.image,
         episodeId,
         episodeNumber: ep.number,
-        episodeTitle: ep.title,
+        episodeTitle: ep.title && ep.title !== ep.id ? ep.title : undefined,
         progress: time,
         duration,
         updatedAt: Date.now(),
@@ -361,11 +454,20 @@ export function Watch() {
   /* ---------------- navigation ---------------- */
   const [autoplayNext, setAutoplayNext] = useState(loadAutoplayNext)
   const toggleAutoplay = () => {
-    setAutoplayNext((v) => {
-      const next = !v
-      saveAutoplayNext(next)
-      return next
-    })
+    const next = !autoplayNext
+    setAutoplayNext(next)
+    saveAutoplayNext(next)
+  }
+
+  const [watchlistTick, setWatchlistTick] = useState(0)
+  const inList = useMemo(
+    () => inWatchlist(provider, animeId),
+    [provider, animeId, userTick, watchlistTick],
+  )
+  const toggleList = () => {
+    if (!knownTitle) return
+    toggleWatchlist({ provider, animeId, title: knownTitle, image: item?.image })
+    setWatchlistTick((t) => t + 1)
   }
 
   const goToEpisode = (ep: Episode) => {
@@ -390,10 +492,11 @@ export function Watch() {
     if (episodesFor !== episodesKey) return map
     const progress = loadProgressMap(provider)
     for (const ep of episodes) {
+      const stored = progress.get(ep.id)
       const p =
-        ep.id === episodeId
+        ep.id === episodeId && liveProgress.time > 5
           ? { time: liveProgress.time, duration: liveProgress.duration }
-          : progress.get(ep.id)
+          : stored
       if (!p || p.time <= 5) continue
       if (p.duration > 0) {
         const pct = Math.min(100, Math.round((p.time / p.duration) * 100))
@@ -478,6 +581,8 @@ export function Watch() {
   ].filter((chip): chip is string => Boolean(chip))
   const otherServerIdx = servers.findIndex((_, i) => i !== activeIdx)
 
+  if (!validProvider) return <NotFound />
+
   return (
     <div className="relative isolate">
       {ambient && (
@@ -510,7 +615,7 @@ export function Watch() {
             state={{ item }}
             className="min-w-0 max-w-[52vw] truncate text-sm text-mist-300 transition duration-200 ease-settle hover:text-white sm:max-w-none"
           >
-            {item?.title ?? episode.title}
+            {knownTitle || (hydrationPending ? 'Loading title…' : episode.title || 'Episode')}
           </Link>
           <span className="ml-auto hidden items-center gap-1.5 rounded-full bg-white/[0.04] px-3 py-1 text-[11px] font-medium text-mist-400 ring-1 ring-white/5 sm:inline-flex">
             <ListVideo className="h-3.5 w-3.5" />
@@ -611,7 +716,11 @@ export function Watch() {
                     <ErrorNote
                       className="relative max-w-md"
                       message={serversError}
-                      onRetry={() => setServersNonce((n) => n + 1)}
+                      onRetry={
+                        isRetryableError(serversError)
+                          ? () => setServersNonce((n) => n + 1)
+                          : undefined
+                      }
                     />
                   </div>
                 ) : serverReady ? (
@@ -675,7 +784,9 @@ export function Watch() {
                       state={{ item }}
                       className="group inline-flex max-w-full items-center gap-1 truncate font-medium text-mist-300 transition duration-200 ease-settle hover:text-white"
                     >
-                      <span className="truncate">{item?.title ?? 'Unknown title'}</span>
+                      <span className="truncate">
+                        {knownTitle || (hydrationPending ? 'Loading title…' : episode.title || 'Episode')}
+                      </span>
                       <ArrowUpRight className="h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-settle group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
                     </Link>
                     {metaChips.length > 0 && (
@@ -772,6 +883,26 @@ export function Watch() {
                     </span>
                     Autoplay next
                   </button>
+                  {knownTitle && (
+                    <button
+                      type="button"
+                      aria-pressed={inList}
+                      onClick={toggleList}
+                      className={cx(
+                        'inline-flex h-8 items-center gap-2 rounded-full px-3 text-xs font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
+                        inList
+                          ? 'bg-mint-500/10 text-mint-200 ring-mint-400/25 hover:bg-mint-500/15'
+                          : 'bg-white/[0.04] text-mist-300 ring-white/10 hover:bg-white/[0.08] hover:text-white',
+                      )}
+                    >
+                      {inList ? (
+                        <BookmarkCheck className="h-3.5 w-3.5" />
+                      ) : (
+                        <Bookmark className="h-3.5 w-3.5" />
+                      )}
+                      {inList ? 'In list' : 'Add to list'}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -831,7 +962,7 @@ export function Watch() {
                         {SERVER_TYPE_LABEL[type] ?? type}
                       </span>
                       <div
-                        role="tablist"
+                        role="group"
                         aria-label={`${SERVER_TYPE_LABEL[type] ?? type} servers`}
                         className="flex min-w-0 flex-wrap items-center gap-2"
                       >
@@ -841,8 +972,7 @@ export function Watch() {
                             <button
                               key={`${server.url}-${idx}`}
                               type="button"
-                              role="tab"
-                              aria-selected={active}
+                              aria-pressed={active}
                               onClick={() => selectServer(idx)}
                               className={cx(
                                 'inline-flex max-w-full items-center gap-2 truncate rounded-full px-3.5 py-1.5 text-xs font-medium ring-1 transition duration-200 ease-settle active:scale-95',
@@ -1034,13 +1164,17 @@ export function Watch() {
               <div className="relative p-4">
                 <ErrorNote
                   message={episodesError}
-                  onRetry={() => {
-                    setEpisodesFor('')
-                    setEpisodesNonce((n) => n + 1)
-                  }}
+                  onRetry={
+                    isRetryableError(episodesError)
+                      ? () => {
+                          setEpisodesFor('')
+                          setEpisodesNonce((n) => n + 1)
+                        }
+                      : undefined
+                  }
                 />
               </div>
-            ) : episodesLoading && orderedEpisodes.length === 0 ? (
+            ) : episodesLoading || (episodesFor !== episodesKey && !dataOnly) ? (
               <div className="relative space-y-1.5 p-4">
                 {Array.from({ length: 8 }).map((_, i) => (
                   <div key={i} className="skeleton h-16 rounded-2xl" />

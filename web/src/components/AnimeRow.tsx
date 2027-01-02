@@ -1,8 +1,9 @@
+import { useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowRight, Loader2 } from 'lucide-react'
 import type { CatalogState } from '../lib/useCatalog'
 import { useCatalogSection } from '../lib/useCatalog'
-import { cx, errorSummary } from '../lib/utils'
+import { cx, errorSummary, isRetryableError } from '../lib/utils'
 import { AnimeCard, CardSkeleton } from './AnimeCard'
 import { Button, ErrorNote } from './ui'
 import {
@@ -16,17 +17,19 @@ import {
 export function RowHeading({
   title,
   action,
+  as: Heading = 'h2',
 }: {
   title: string
   action?: React.ReactNode
+  as?: 'h1' | 'h2'
 }) {
   return (
     <div className="mb-4 flex items-end justify-between gap-4">
       <div className="flex items-center gap-3">
         <span className="h-5 w-1 rounded-full bg-iris-400" />
-        <h2 className="font-display text-xl font-bold uppercase tracking-[0.08em] text-white sm:text-2xl">
+        <Heading className="font-display text-xl font-bold uppercase tracking-[0.08em] text-white sm:text-2xl">
           {title}
-        </h2>
+        </Heading>
       </div>
       {action}
     </div>
@@ -38,16 +41,22 @@ export function CatalogRow({
   state,
   id,
   viewAllTo,
+  suppressErrors,
 }: {
   title: string
   state: CatalogState
   id?: string
   viewAllTo?: string
+  suppressErrors?: boolean
 }) {
   const { items, loading, loadingMore, hasMore, errors, error, loadMore, reload } = state
 
   const allFailed = !loading && items.length === 0 && !!errors && Object.keys(errors).length > 0
   const partialErrors = items.length > 0 && errors && Object.keys(errors).length > 0
+
+  if (suppressErrors && (error || allFailed)) return null
+
+  const retryable = !errors || Object.values(errors).some(isRetryableError)
 
   return (
     <section id={id} className="scroll-mt-24">
@@ -74,11 +83,14 @@ export function CatalogRow({
       />
 
       {error ? (
-        <ErrorNote message={`Could not load ${title.toLowerCase()}: ${error}`} onRetry={reload} />
+        <ErrorNote
+          message={`Could not load ${title.toLowerCase()}: ${error}`}
+          onRetry={isRetryableError(error) ? reload : undefined}
+        />
       ) : allFailed ? (
         <ErrorNote
           message={`Providers failed — ${errorSummary(errors)}`}
-          onRetry={reload}
+          onRetry={retryable ? reload : undefined}
         />
       ) : loading ? (
         <div className="flex gap-4 overflow-hidden">
@@ -112,7 +124,7 @@ export function CatalogRow({
             <CarouselPrevious className="absolute -left-2 top-1/2 z-10 -translate-y-1/2" />
             <CarouselNext className="absolute -right-2 top-1/2 z-10 -translate-y-1/2" />
           </Carousel>
-          {partialErrors && (
+          {partialErrors && !suppressErrors && (
             <p
               className={cx('mt-1 text-[11px] text-mist-500')}
               title={errorSummary(errors)}
@@ -133,13 +145,33 @@ export function AnimeRow({
   id,
   providers,
   viewAllTo,
+  suppressErrors,
+  onErrors,
 }: {
   title: string
   section: string
   id?: string
   providers?: string
   viewAllTo?: string
+  suppressErrors?: boolean
+  onErrors?: (
+    section: string,
+    error: string | null,
+    errors: Record<string, string> | undefined,
+  ) => void
 }) {
   const state = useCatalogSection(section, providers)
-  return <CatalogRow title={title} state={state} id={id} viewAllTo={viewAllTo} />
+  const { error, errors } = state
+  useEffect(() => {
+    onErrors?.(section, error, errors)
+  }, [section, error, errors, onErrors])
+  return (
+    <CatalogRow
+      title={title}
+      state={state}
+      id={id}
+      viewAllTo={viewAllTo}
+      suppressErrors={suppressErrors}
+    />
+  )
 }

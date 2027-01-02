@@ -1,9 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Compass, Flame, Home, Play, Search } from 'lucide-react'
-import { api } from '../lib/api'
+import { loadProviders } from '../lib/api'
 import type { ProviderInfo } from '../lib/types'
 import { cx } from '../lib/utils'
+
+const PRIMARY_LINKS = [
+  { to: '/', label: 'Home', icon: Home, end: true },
+  { to: '/discover', label: 'Discover', icon: Flame, end: false },
+  { to: '/search', label: 'Browse', icon: Compass, end: false },
+]
 
 function HeaderSearch() {
   const navigate = useNavigate()
@@ -74,20 +80,43 @@ export function Layout() {
   const [providers, setProviders] = useState<ProviderInfo[]>([])
   const [scrolled, setScrolled] = useState(false)
   const { pathname } = useLocation()
+  const mainRef = useRef<HTMLElement>(null)
+  const firstPathRef = useRef(true)
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    api
-      .providers(ctrl.signal)
-      .then(setProviders)
+    let alive = true
+    loadProviders()
+      .then((list) => {
+        if (alive) setProviders(list)
+      })
       .catch(() => {
         // Header badge is informational; ignore failures.
       })
-    return () => ctrl.abort()
+    return () => {
+      alive = false
+    }
   }, [])
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' })
+  }, [pathname])
+
+  useEffect(() => {
+    if (firstPathRef.current) {
+      firstPathRef.current = false
+      return
+    }
+    const frame = requestAnimationFrame(() => {
+      const main = mainRef.current
+      if (!main) return
+      const heading = main.querySelector('h1')
+      if (heading instanceof HTMLElement && !heading.hasAttribute('tabindex')) {
+        heading.setAttribute('tabindex', '-1')
+      }
+      const target = heading instanceof HTMLElement ? heading : main
+      target.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
   }, [pathname])
 
   useEffect(() => {
@@ -98,7 +127,13 @@ export function Layout() {
   }, [])
 
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div className="flex min-h-dvh flex-col pb-16 md:pb-0">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-full focus:bg-white focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-ink-950"
+      >
+        Skip to content
+      </a>
       <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
         <div className="absolute -top-48 left-1/2 h-[520px] w-[860px] -translate-x-1/2 rounded-full bg-white/[0.04] blur-[130px]" />
         <div className="absolute bottom-0 right-0 h-[380px] w-[540px] rounded-full bg-white/[0.03] blur-[140px]" />
@@ -190,9 +225,33 @@ export function Layout() {
         </div>
       </header>
 
-      <main className="flex-1">
+      <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 outline-none">
         <Outlet />
       </main>
+
+      <nav
+        aria-label="Primary mobile"
+        className="fixed inset-x-0 bottom-0 z-50 border-t border-white/10 bg-ink-950/90 backdrop-blur-xl md:hidden"
+      >
+        <div className="mx-auto flex max-w-md items-stretch justify-around px-2 pb-[env(safe-area-inset-bottom)]">
+          {PRIMARY_LINKS.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              className={({ isActive }) =>
+                cx(
+                  'flex min-h-14 flex-1 flex-col items-center justify-center gap-1 rounded-xl px-2 py-2 text-[11px] font-medium transition duration-200 ease-settle',
+                  isActive ? 'text-white' : 'text-mist-400 hover:text-white',
+                )
+              }
+            >
+              <Icon className="h-5 w-5" />
+              {label}
+            </NavLink>
+          ))}
+        </div>
+      </nav>
 
       <footer className="border-t border-white/5">
         <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-1 px-4 py-6 text-xs text-mist-500 sm:flex-row sm:items-center sm:justify-between md:px-8">

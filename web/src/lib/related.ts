@@ -1,9 +1,15 @@
 import type { UnifiedResult } from './types'
 
-// normalizeTitle trims, lowercases and strips non-alphanumerics so title
-// comparisons ignore casing and punctuation.
+// normalizeTitle trims, folds diacritics, lowercases and strips
+// non-alphanumerics so title comparisons ignore casing, accents and
+// punctuation while keeping non-Latin scripts intact.
 export function normalizeTitle(title: string): string {
-  return title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
+  return title
+    .trim()
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
 }
 
 function genreSet(genres?: string[]): Set<string> {
@@ -17,20 +23,32 @@ function genreSet(genres?: string[]): Set<string> {
 
 export interface RelatedSubject {
   title: string
+  normalizedTitle?: string
+  aliases?: string[]
   genres?: string[]
 }
 
-// rankRelated returns the candidates closest to the current title. Titles are
-// matched by normalized title/normalizedTitle and deduped by normalizedTitle
-// (first occurrence wins). With genres on the current title, only candidates
-// sharing at least one genre are kept and sorted by shared-genre count (ties
-// keep pool order); without genres, the pool order is the fallback ranking.
+// rankRelated returns the candidates closest to the current title. Candidates
+// are excluded when any of their titles/normalized titles/provider titles
+// matches the current title, its normalized title or one of its aliases.
+// Titles are deduped by normalizedTitle (first matching occurrence wins). With
+// genres on the current title, only candidates sharing at least one genre are
+// kept and sorted by shared-genre count (ties keep pool order); without
+// genres, the pool order is the fallback ranking.
 export function rankRelated(
   current: RelatedSubject,
   candidates: UnifiedResult[],
   limit = 12,
 ): UnifiedResult[] {
-  const currentKey = normalizeTitle(current.title)
+  const currentKeys = new Set<string>()
+  const addCurrentKey = (value?: string) => {
+    if (!value) return
+    const key = normalizeTitle(value)
+    if (key) currentKeys.add(key)
+  }
+  addCurrentKey(current.title)
+  addCurrentKey(current.normalizedTitle)
+  for (const alias of current.aliases ?? []) addCurrentKey(alias)
   const currentGenres = genreSet(current.genres)
   const seen = new Set<string>()
   const scored: { item: UnifiedResult; shared: number; order: number }[] = []
@@ -38,10 +56,13 @@ export function rankRelated(
   candidates.forEach((candidate, order) => {
     const titleKey = normalizeTitle(candidate.title)
     const normalizedKey = normalizeTitle(candidate.normalizedTitle ?? '')
-    if (currentKey && (titleKey === currentKey || normalizedKey === currentKey)) return
+    const candidateKeys = [titleKey, normalizedKey]
+    for (const provider of Object.values(candidate.providers ?? {})) {
+      candidateKeys.push(normalizeTitle(provider.title))
+    }
+    if (currentKeys.size > 0 && candidateKeys.some((key) => key && currentKeys.has(key))) return
     const dedupeKey = normalizedKey || titleKey
     if (!dedupeKey || seen.has(dedupeKey)) return
-    seen.add(dedupeKey)
 
     let shared = 0
     if (currentGenres.size > 0) {
@@ -51,6 +72,7 @@ export function rankRelated(
       }
       if (shared === 0) return
     }
+    seen.add(dedupeKey)
     scored.push({ item: candidate, shared, order })
   })
 

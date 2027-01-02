@@ -21,25 +21,35 @@ export function useCatalogSection(section: string, providers?: string): CatalogS
   const [items, setItems] = useState<UnifiedResult[]>([])
   const [page, setPage] = useState(0)
   const [hasMore, setHasMore] = useState(false)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(Boolean(section))
   const [loadingMore, setLoadingMore] = useState(false)
   const [errors, setErrors] = useState<Record<string, string> | undefined>()
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
   const seen = useRef<Set<string>>(new Set())
-  const abortRef = useRef<AbortController | null>(null)
+  const generation = useRef(0)
+  const moreAbort = useRef<AbortController | null>(null)
+  const requestKey = `${section}\0${providers ?? ''}\0${nonce}`
+  const requestKeyRef = useRef(requestKey)
+  requestKeyRef.current = requestKey
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    abortRef.current?.abort()
-    abortRef.current = ctrl
-    seen.current = new Set()
-    setLoading(true)
+    generation.current += 1
+    moreAbort.current?.abort()
+    moreAbort.current = null
+    setLoadingMore(false)
     setError(null)
     setErrors(undefined)
     setItems([])
     setPage(0)
     setHasMore(false)
+    if (!section) {
+      setLoading(false)
+      return
+    }
+    const ctrl = new AbortController()
+    seen.current = new Set()
+    setLoading(true)
     api
       .catalog(section, { page: 1, perPage: PER_PAGE, providers }, ctrl.signal)
       .then((res) => {
@@ -64,13 +74,27 @@ export function useCatalogSection(section: string, providers?: string): CatalogS
     return () => ctrl.abort()
   }, [section, providers, nonce])
 
+  useEffect(
+    () => () => {
+      moreAbort.current?.abort()
+    },
+    [],
+  )
+
   const loadMore = useCallback(() => {
-    if (loading || loadingMore || !hasMore) return
+    if (!section || loading || loadingMore || !hasMore) return
+    const gen = generation.current
+    const key = requestKeyRef.current
     const next = page + 1
+    const ctrl = new AbortController()
+    moreAbort.current?.abort()
+    moreAbort.current = ctrl
     setLoadingMore(true)
     api
-      .catalog(section, { page: next, perPage: PER_PAGE, providers })
+      .catalog(section, { page: next, perPage: PER_PAGE, providers }, ctrl.signal)
       .then((res) => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
         const fresh = res.results.filter((r) => {
           const key = r.normalizedTitle || r.title
           if (seen.current.has(key)) return false
@@ -82,9 +106,18 @@ export function useCatalogSection(section: string, providers?: string): CatalogS
         setPage(next)
         setErrors(res.errors)
       })
-      .catch((e: Error) => setErrors((prev) => ({ ...prev, page: e.message })))
-      .finally(() => setLoadingMore(false))
-  }, [loading, loadingMore, hasMore, page, section, providers])
+      .catch((e: Error) => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
+        setErrors((prev) => ({ ...prev, page: e.message }))
+      })
+      .finally(() => {
+        if (gen !== generation.current || key !== requestKeyRef.current || ctrl.signal.aborted)
+          return
+        if (moreAbort.current === ctrl) moreAbort.current = null
+        setLoadingMore(false)
+      })
+  }, [section, loading, loadingMore, hasMore, page, providers])
 
   const reload = useCallback(() => setNonce((n) => n + 1), [])
 
