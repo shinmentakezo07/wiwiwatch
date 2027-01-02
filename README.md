@@ -65,6 +65,9 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min). Optional `&title=` on streaming providers merges AniList per-episode thumbnails by title match (failures silent, cached 10 min) |
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
+| `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source}` keyed by the anonymous `kaze_uid` cookie (sets it when missing) |
+| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`); body ≤1 MiB |
+| `DELETE /api/user` | Clear history, progress, recents and catalog source |
 | `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
 | `GET /` | Embedded test UI |
 
@@ -72,7 +75,7 @@ Normalized shapes (`internal/provider`):
 
 ```jsonc
 // episode
-{"number": 1, "id": "37611", "title": "Episode 1", "url": "https://…"}
+{"number": 1, "id": "37611", "title": "Episode 1", "url": "https://…", "image": "https://…"}
 
 // server
 {"type": "sub", "track": "ssub", "name": "sun · icarus-2-1", "url": "https://…",
@@ -81,22 +84,40 @@ Normalized shapes (`internal/provider`):
 // stream
 {"source": "https://…/master.m3u8", "type": "hls", "tracks": [], "embed": "…",
  "headers": {"Referer": "https://megaplay.buzz/"}}
+
+// viewer state
+{"history": [{"provider": "anilist", "animeId": "20", "title": "Naruto",
+              "episodeId": "1", "episodeNumber": 1, "progress": 42.5,
+              "duration": 1440, "updatedAt": 1700000000000}],
+ "progress": {"anilist": {"1": [42.5, 1440]}},
+ "autoplay": true, "recents": ["naruto"], "source": "anilist"}
 ```
+
+`episode.image` is optional: streaming providers leave it empty and the gateway
+merges it from AniList when the request includes the title (see above).
 
 ## UI flow
 
 0. The home view shows a featured **Trending** hero, a **Continue watching**
-   rail (local history + progress), and catalog rows for Trending / Popular /
-   Latest / New / Upcoming / Top, each with Load more pagination. A source
-   picker (**All sources / AniList / MyAnimeList**) scopes the metadata behind
-   those rows and is remembered per viewer; the **Discover** page (`/discover`)
-   shows the same catalog rows with the same picker.
+   rail (server-side history + progress), and catalog rows for Trending /
+   Popular / Latest / New / Upcoming / Top, each with Load more pagination. A
+   source picker (**All sources / AniList / MyAnimeList**) scopes the metadata
+   behind those rows and is remembered per viewer; the **Discover** page
+   (`/discover`) shows the same catalog rows with the same picker, and each
+   row links to its own section page (`/discover/trending`, `/discover/top`,
+   `/discover/popular`, `/discover/latest`, `/discover/new`,
+   `/discover/upcoming`) — a full poster grid with Load more and the same
+   picker.
 1. Search by name with scope **all providers** (unified, deduped by title) or a
    single provider.
 2. Click a result → **detail view**: poster, title, format, year, status,
    episode count, genres, synopsis, and provider tabs for sources that have it.
+   AniList/MyAnimeList are metadata-only, so they never appear as watch
+   sources; opening a title on one of them automatically re-resolves to the
+   first streaming provider that carries it (searching all sources if needed).
 3. Pick a provider tab → episodes load for that provider (filter/sort, watched
-   markers, Continue/Start button).
+   markers, Continue/Start button; per-episode thumbnails are merged from
+   AniList by title match).
 4. Pick an episode → **watch view**: servers load; the first SUB server plays
    automatically (HLS through `/api/hls`, MP4 directly, or iframe embed as
    fallback), with auto-fallback to the next server on failure, prev/next
@@ -116,6 +137,16 @@ Normalized shapes (`internal/provider`):
   permissions.
 - Every switch tears down hls.js, MSE buffers, videos and iframes, and stale
   async resolutions are ignored via a playback token.
+
+### Viewer state
+
+History, per-episode progress, the autoplay-next toggle, recent searches and
+the catalog source preference live **server-side in memory**
+(`internal/api/userdata.go`), keyed by an anonymous `HttpOnly` `kaze_uid`
+cookie (1 year). The SPA hydrates from `GET /api/user` on load and debounces
+mutations to `POST /api/user` (700 ms, `keepalive`); the browser stores nothing
+persistent, only `sessionStorage` navigation handoff. Restarting the server
+clears viewer state; it is not shared across multiple processes.
 
 Playback flow: `search?q=…` → pick a result `id` → `episodes` → pick an
 episode `id` → `servers` → pick a server → `stream` with its URL (and
@@ -313,7 +344,9 @@ playable streams.
   `stream` a `type:"error"` source pointing at a streaming provider.
 - **Client:** shared process-wide with a 2-call concurrency cap (Jikan asks
   ~3 req/s), up to 2 retries on HTTP 429/403 with a 1s delay, and a response
-  cache (500 entries / 5 min) + singleflight.
+  cache (500 entries / 5 min) + singleflight. A network-error circuit breaker
+  (3 consecutive failures → 5-min fast-fail, then probe) keeps an unreachable
+  origin from stalling unified requests; cached responses are still served.
 
 ## Environment
 
@@ -345,12 +378,12 @@ internal/aniyan/            aniyan client + adapter
 internal/miruro/            miruro client (catalog v1 + legacy), adapter
 internal/reanime/           reanime client (devalue __data.json + flix), adapter
 internal/anilist/           AniList GraphQL client + metadata-only adapter (shared with miruro fallback)
-internal/jikan/            Jikan REST v4 client + metadata-only adapter (MyAnimeList data)
-internal/cache/               generic bounded TTL cache (search pages, episode lists, fallback servers)
+internal/jikan/             Jikan REST v4 client + metadata-only adapter (MyAnimeList data)
+internal/cache/             generic bounded TTL cache (search pages, episode lists, fallback servers)
 internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting
 internal/hls/               playlist rewriter (carries Referer/Origin)
-internal/api/               gateway routes, HLS proxy, embedded SPA (internal/api/web/dist, built from web/)
+internal/api/               gateway routes, HLS proxy, viewer state (userdata.go), embedded SPA (internal/api/web/dist, built from web/)
 web/                        Vite + React + TypeScript + Tailwind v4 frontend
 ```
 
@@ -376,3 +409,5 @@ web/                        Vite + React + TypeScript + Tailwind v4 frontend
   mid-download; missing requests were recovered from the live sites' JS
   (`at-api.js`, `watch.js`, `nodes_48…js`).
 - Signed stream URLs expire (~20–30 min); resolve per click, never cache.
+- Viewer state (`/api/user`) is in-memory and keyed by one cookie: lost on
+  server restart and not shared across multiple instances.

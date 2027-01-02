@@ -10,6 +10,9 @@
 *.test
 *.out
 
+# Embedded SPA build output (built by web/ npm run build and Docker)
+/internal/api/web/dist/
+
 # Local env / secrets / logs
 .env
 .env.*

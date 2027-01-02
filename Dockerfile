@@ -14,7 +14,7 @@ WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-# Fresh SPA dist overrides the committed one
+# SPA dist is gitignored; inject the freshly built one before go:embed
 COPY --from=web /build/internal/api/web/dist ./internal/api/web/dist
 RUN CGO_ENABLED=0 go build -trimpath -o /out/server ./cmd/server
 
