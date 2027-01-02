@@ -22,7 +22,7 @@ export interface HistoryEntry {
 
 type ProgressStore = Record<string, Record<string, [number, number]>>
 
-export type CatalogSource = '' | 'anilist' | 'jikan'
+export type CatalogSource = '' | 'anilist'
 
 export interface WatchlistEntry {
   provider: string
@@ -257,7 +257,7 @@ const ready: Promise<void> = fetch('/api/user')
       const serverRecents = sanitizeRecents(raw.recents)
       state.recents = dirty.recents ? mergeRecents(serverRecents) : serverRecents
     }
-    if ((raw.source === '' || raw.source === 'anilist' || raw.source === 'jikan') && !dirty.source) {
+    if ((raw.source === '' || raw.source === 'anilist') && !dirty.source) {
       state.source = raw.source
     }
     removedHistory.clear()

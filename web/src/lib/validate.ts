@@ -1,4 +1,5 @@
 import type { Episode, SearchResult, UnifiedResult } from './types'
+import { isHiddenProvider } from './utils'
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -16,6 +17,7 @@ export function toUnifiedResult(value: unknown): UnifiedResult | null {
   if (!isRecord(value.providers)) return null
   const providers: Record<string, SearchResult> = {}
   for (const [name, raw] of Object.entries(value.providers)) {
+    if (isHiddenProvider(name)) continue
     if (isSearchResult(raw)) providers[name] = raw
   }
   if (Object.keys(providers).length === 0) return null

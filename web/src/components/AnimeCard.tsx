@@ -68,8 +68,8 @@ export function AnimeCard({
   const Heading = titleAs
   const target = primaryProvider(item)
   if (!target) return null
-  // anilist/jikan are data-only — never list them as watch sources unless
-  // they're all a card has (Discover scoped to a metadata source).
+  // Metadata providers are data-only — never list them as watch sources
+  // unless they're all a card has (Discover scoped to a metadata source).
   const all = orderedProviders(Object.keys(item.providers))
   const streaming = all.filter((p) => !isDataProvider(p))
   const providers = streaming.length > 0 ? streaming : all

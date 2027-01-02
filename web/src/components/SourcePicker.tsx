@@ -5,11 +5,10 @@ import { cx } from '../lib/utils'
 const OPTIONS: { value: CatalogSource; label: string }[] = [
   { value: '', label: 'All sources' },
   { value: 'anilist', label: 'AniList' },
-  { value: 'jikan', label: 'MyAnimeList' },
 ]
 
 // SourcePicker chooses which metadata source feeds the catalog rows:
-// every provider (unified), AniList only, or Jikan (MyAnimeList) only.
+// every provider (unified) or AniList only.
 // The choice is saved server-side with the rest of the viewer's state.
 export function SourcePicker({
   value,

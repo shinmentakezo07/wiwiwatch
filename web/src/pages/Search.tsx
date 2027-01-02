@@ -6,7 +6,7 @@ import { Button, ErrorNote, Skeleton } from '../components/ui'
 import { api, loadProviders } from '../lib/api'
 import { loadRecents, rememberSearch, userReady } from '../lib/storage'
 import type { ProviderInfo, UnifiedResult } from '../lib/types'
-import { cx, errorSummary, isRetryableError, providerMeta } from '../lib/utils'
+import { cx, errorSummary, isHiddenProvider, isRetryableError, providerMeta } from '../lib/utils'
 
 const PER_PAGE = 24
 const SUGGESTIONS = ['one piece', 'jujutsu kaisen', 'attack on titan', 'naruto', 'bleach', 'solo leveling']
@@ -14,7 +14,8 @@ const SUGGESTIONS = ['one piece', 'jujutsu kaisen', 'attack on titan', 'naruto',
 export function SearchPage() {
   const [params, setParams] = useSearchParams()
   const q = (params.get('q') ?? '').trim()
-  const provider = params.get('provider') ?? 'all'
+  const requestedProvider = params.get('provider') ?? 'all'
+  const provider = isHiddenProvider(requestedProvider) ? 'all' : requestedProvider
 
   const [providers, setProviders] = useState<ProviderInfo[]>([])
   const [items, setItems] = useState<UnifiedResult[]>([])

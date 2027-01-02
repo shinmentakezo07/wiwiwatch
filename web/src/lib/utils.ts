@@ -6,11 +6,19 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 
 // Preferred provider order for tabs and default playback source.
 // anilist is metadata-only (catalog/search/posters), so it sorts last for playback.
-export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist', 'jikan']
+export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist']
 
 // Metadata-only providers: search/catalog/episode data, never playable servers.
 // They must not be offered as watch sources.
 export const DATA_PROVIDERS = ['anilist', 'jikan']
+
+// Backend providers kept out of the UI (jikan/MyAnimeList metadata is only
+// used server-side to enrich merged results).
+export const HIDDEN_PROVIDERS = ['jikan']
+
+export function isHiddenProvider(name: string): boolean {
+  return HIDDEN_PROVIDERS.includes(name)
+}
 
 // Providers that can resolve playback, in the order sources are offered.
 export const STREAMING_PROVIDERS = PROVIDER_ORDER.filter((p) => !DATA_PROVIDERS.includes(p))
@@ -64,11 +72,6 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   anilist: {
     label: 'AniList',
     dot: 'bg-blue-400',
-    chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
-  },
-  jikan: {
-    label: 'MyAnimeList',
-    dot: 'bg-indigo-400',
     chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },
 }

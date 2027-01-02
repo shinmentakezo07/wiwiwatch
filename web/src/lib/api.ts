@@ -1,4 +1,4 @@
-import { decodeEntities } from './utils'
+import { decodeEntities, isHiddenProvider } from './utils'
 import { isRecord, toEpisode, toUnifiedResult } from './validate'
 import type {
   CatalogPage,
@@ -55,7 +55,7 @@ function toUnifiedPage(raw: Record<string, unknown>): UnifiedPage {
 function toProviders(raw: Record<string, unknown>): ProviderInfo[] {
   if (!Array.isArray(raw.providers)) throw new Error('Unexpected response from server')
   return raw.providers.flatMap((p) => {
-    if (!isRecord(p) || typeof p.name !== 'string') return []
+    if (!isRecord(p) || typeof p.name !== 'string' || isHiddenProvider(p.name)) return []
     const capabilities = Array.isArray(p.capabilities)
       ? p.capabilities.filter((c): c is string => typeof c === 'string')
       : []

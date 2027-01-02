@@ -588,7 +588,7 @@ export function AnimeDetail() {
     }
   }, [item, enriched])
 
-  // anilist/jikan are metadata-only: never offer them as watch sources.
+  // Metadata-only providers are never offered as watch sources.
   // Streaming sources are looked up across the streaming providers and merged
   // into the watch tabs so every provider that carries the title is selectable
   // — including on a data-provider page opened from a single-source card.
@@ -869,7 +869,7 @@ export function AnimeDetail() {
     if (!query || !key || query === id || enrichedRef.current === key) return
     const ctrl = new AbortController()
     api
-      .search({ q: query, providers: 'anilist,jikan', perPage: 5 }, ctrl.signal)
+      .search({ q: query, providers: 'anilist', perPage: 5 }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
         enrichedRef.current = key

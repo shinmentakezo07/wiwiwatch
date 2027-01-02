@@ -1,8 +1,11 @@
-// Package jikan adapts the Jikan REST API (api.jikan.moe — the unofficial
-// MyAnimeList API) to the gateway's normalized provider API. Like anilist,
-// jikan is a metadata provider: catalogs, search, posters and episode
-// titles, but no playable streams. Playback stays with the streaming
-// providers (aniwatch, aniyan, miruro, reanime).
+// Package jikan adapts a Jikan-v4-compatible REST API (MyAnimeList data) to
+// the gateway's normalized provider API. The original public Jikan API
+// (api.jikan.moe) was discontinued on 2026-10-01, so the default base is
+// Tenrai (api.tenrai.org/v1), a drop-in Jikan v4 schema successor; override
+// with JIKAN_BASE to use a self-hosted Jikan instance. Like anilist, jikan is
+// a metadata provider: catalogs, search, posters and episode titles, but no
+// playable streams. Playback stays with the streaming providers (aniwatch,
+// aniyan, miruro, reanime).
 package jikan
 
 import (
@@ -13,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +26,11 @@ import (
 	"aniwatchproxy/internal/provider"
 )
 
-const DefaultBase = "https://api.jikan.moe/v4"
+const DefaultBase = "https://api.tenrai.org/v1"
 
-// Jikan allows ~3 req/s and 60 req/min per IP; the catalog prewarm fires a
-// burst of section requests, so retry briefly and cap concurrency.
+// Tenrai allows 4 req/s and 120 req/min per IP (self-hosted Jikan has its own
+// limits); the catalog prewarm fires a burst of section requests, so retry
+// briefly and cap concurrency.
 var (
 	jikanRetryDelay = 1 * time.Second
 	jikanMaxRetries = 2
@@ -154,6 +159,17 @@ func (c *Client) GetJSON(ctx context.Context, path string, out any) error {
 	return json.Unmarshal(data, out)
 }
 
+// retryDelay returns how long to wait before retrying a rate-limited request:
+// the upstream's Retry-After seconds when present, otherwise jikanRetryDelay.
+func retryDelay(header http.Header) time.Duration {
+	if v := strings.TrimSpace(header.Get("Retry-After")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return jikanRetryDelay
+}
+
 func (c *Client) fetch(ctx context.Context, path string) (json.RawMessage, error) {
 	for attempt := 0; ; attempt++ {
 		status, header, body, err := c.get(ctx, path)
@@ -162,7 +178,7 @@ func (c *Client) fetch(ctx context.Context, path string) (json.RawMessage, error
 		}
 		if (status == http.StatusTooManyRequests || status == http.StatusForbidden) && attempt < jikanMaxRetries {
 			select {
-			case <-time.After(jikanRetryDelay):
+			case <-time.After(retryDelay(header)):
 				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()

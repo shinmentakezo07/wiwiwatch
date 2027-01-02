@@ -13,7 +13,7 @@ Currently wired providers:
 | `miruro`   | AniList catalog; catalog v1 search/episodes + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
 | `reanime`  | `/watch/{slug}/__data.json` | `/api/flix/{anilistId}/{ep}?mal=` | iframe embed | flixcloud.cc embeds (Cloudflare + WASM-encrypted HLS) |
 | `anilist`  | AniList GraphQL (`graphql.anilist.co`) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
-| `jikan`    | Jikan REST v4 (`api.jikan.moe`, MyAnimeList data) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
+| `jikan`    | Jikan-v4-compatible REST (`api.tenrai.org/v1`, MyAnimeList data) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
 
 ## Run
 
@@ -104,7 +104,7 @@ merges it from AniList when the request includes the title (see above).
 0. The home view shows a featured **Trending** hero, a **Continue watching**
    rail (server-side history + progress), and catalog rows for Trending /
    Popular / Latest / New / Upcoming / Top, each with Load more pagination. A
-   source picker (**All sources / AniList / MyAnimeList**) scopes the metadata
+   source picker (**All sources / AniList**) scopes the metadata
    behind those rows and is remembered per viewer; the **Discover** page
    (`/discover`) shows the same catalog rows with the same picker, and each
    row links to its own section page (`/discover/trending`, `/discover/top`,
@@ -116,8 +116,9 @@ merges it from AniList when the request includes the title (see above).
    provider.
 2. Click a result → **detail view**: poster, title, format, year, status,
    episode count, genres, synopsis, and provider tabs for sources that have it.
-   AniList/MyAnimeList are metadata-only, so they never appear as watch
-   sources; opening a title on one of them automatically resolves its
+   AniList is metadata-only, so it never appears as a watch source (the
+   backend `jikan` provider is hidden from the UI and only enriches merged
+   results); opening a title on AniList automatically resolves its
    streaming providers via `GET /api/match?title=…&providers=<streaming>`
    and jumps to the first one that carries it, keeping every streaming
    provider as a selectable tab. An "Add to list" toggle saves the title to
@@ -350,10 +351,13 @@ stays with the streaming providers.
 
 ### jikan
 
-Metadata-only provider over the Jikan REST v4 API — the unofficial
-MyAnimeList API (`https://api.jikan.moe/v4`, override with `JIKAN_BASE`).
-Like anilist it supplies search, catalog rows and episode lists, but no
-playable streams.
+Metadata-only provider over a Jikan-v4-compatible REST API — MyAnimeList data.
+The original public Jikan API (`api.jikan.moe`) was discontinued on October 1,
+2026, so the default base is Tenrai (`https://api.tenrai.org/v1`, Jikan v4
+schema, 4 req/s and 120 req/min per IP). Override with `JIKAN_BASE` to point
+at a self-hosted Jikan instance or another Jikan-v4-compatible API. Like
+anilist it supplies search, catalog rows and episode lists, but no playable
+streams.
 
 - **Catalog:** REST paths mapped from the gateway sections: `trending` →
   `/top/anime?filter=airing`, `popular` → `/top/anime?filter=bypopularity`,
@@ -371,9 +375,9 @@ playable streams.
   1-based episode numbers.
 - **Servers / streams:** not supported. `servers` returns an error and
   `stream` a `type:"error"` source pointing at a streaming provider.
-- **Client:** shared process-wide with a 2-call concurrency cap (Jikan asks
-  ~3 req/s), up to 2 retries on HTTP 429/403 with a 1s delay, and a response
-  cache (500 entries / 5 min) + singleflight. A network-error circuit breaker
+- **Client:** shared process-wide with a 2-call concurrency cap, up to 2
+  retries on HTTP 429/403 (honoring `Retry-After`, otherwise 1s), and a
+  response cache (500 entries / 5 min) + singleflight. A network-error circuit breaker
   (3 consecutive failures → 5-min fast-fail, then a single half-open probe;
   body-read failures count as network errors) keeps an unreachable origin from
   stalling unified requests; cached responses are still served.
@@ -391,7 +395,7 @@ playable streams.
 | `REANIME_BASE` | `https://reanime.cz` | Reanime origin |
 | `REANIME_UA` | desktop Chrome UA | User-Agent override |
 | `ANILIST_BASE` | `https://graphql.anilist.co` | AniList GraphQL endpoint (also used by miruro's fallback) |
-| `JIKAN_BASE` | `https://api.jikan.moe/v4` | Jikan (MyAnimeList) REST endpoint |
+| `JIKAN_BASE` | `https://api.tenrai.org/v1` | Jikan-v4-compatible (MyAnimeList) REST endpoint; point at a self-hosted Jikan for higher limits |
 | `HLS_ALLOWED_HOSTS` | – (any public host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`); explicit entries also allow private/loopback hosts |
 | `HLS_MAX_SEGMENT_BYTES` | `67108864` (64 MiB) | Cap on one HLS segment response; larger segments are refused |
 | `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second (non-finite/invalid values fall back to the default) |

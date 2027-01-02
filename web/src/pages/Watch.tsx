@@ -201,7 +201,7 @@ export function Watch() {
     return () => ctrl.abort()
   }, [validProvider, item, provider, animeId, hydrateKey])
 
-  // Metadata providers (anilist/jikan) can't play: bounce to the detail page,
+  // Metadata providers can't play: bounce to the detail page,
   // which jumps to the first streaming source carrying the title.
   const dataOnly = isDataProvider(provider)
   useEffect(() => {
