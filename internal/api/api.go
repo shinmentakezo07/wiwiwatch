@@ -26,6 +26,7 @@ import (
 
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
+	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/hls"
 	"aniwatchproxy/internal/httpx"
@@ -275,6 +276,7 @@ func New() http.Handler {
 		providers: map[string]provider.Provider{
 			"aniwatch": aniwatch.NewProvider(),
 			"aniyan":   aniyan.NewProvider(),
+			"anilist":  anilist.NewProvider(),
 			"miruro":   miruro.NewProvider(),
 			"reanime":  reanime.NewProvider(),
 		},
