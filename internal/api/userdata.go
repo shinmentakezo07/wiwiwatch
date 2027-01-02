@@ -10,11 +10,14 @@ import (
 )
 
 // userdata.go keeps per-viewer state (watch history, episode progress,
-// autoplay toggle, recent searches) server-side in memory, keyed by an
-// anonymous cookie, so the browser stores nothing. Restarting the server
-// clears it — it's a convenience cache, not user data to protect.
+// autoplay toggle, recent searches, catalog source, watchlist) server-side in
+// memory, keyed by an anonymous cookie, so the browser stores nothing.
+// Restarting the server clears it — it's a convenience cache, not user data to
+// protect.
 
 const userCookie = "kaze_uid"
+
+const maxWatchlist = 100
 
 // HistoryEntry mirrors the frontend's continue-watching row; field names match
 // the JSON the browser already sends.
@@ -31,13 +34,22 @@ type HistoryEntry struct {
 	UpdatedAt     int64   `json:"updatedAt"`
 }
 
+// WatchlistEntry identifies one title saved to the viewer's watchlist.
+type WatchlistEntry struct {
+	Provider string `json:"provider"`
+	AnimeID  string `json:"animeId"`
+	Title    string `json:"title"`
+	Image    string `json:"image,omitempty"`
+}
+
 type userData struct {
-	mu       sync.Mutex
-	history  []HistoryEntry                   // newest first
-	progress map[string]map[string][2]float64 // provider -> episodeId -> {time, duration}
-	autoplay bool
-	recents  []string
-	source   string // catalog source preference: "", "anilist" or "jikan"
+	mu        sync.Mutex
+	history   []HistoryEntry                   // newest first
+	progress  map[string]map[string][2]float64 // provider -> episodeId -> {time, duration}
+	autoplay  bool
+	recents   []string
+	source    string // catalog source preference: "", "anilist" or "jikan"
+	watchlist []WatchlistEntry
 }
 
 type userStore struct {
@@ -105,21 +117,23 @@ func (s *server) handleUserGet(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"history":  u.history,
-		"progress": u.progress,
-		"autoplay": u.autoplay,
-		"recents":  u.recents,
-		"source":   u.source,
+		"history":   u.history,
+		"progress":  u.progress,
+		"autoplay":  u.autoplay,
+		"recents":   u.recents,
+		"source":    u.source,
+		"watchlist": u.watchlist,
 	})
 }
 
 func (s *server) handleUserPost(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		History  *[]HistoryEntry                   `json:"history"`
-		Progress *map[string]map[string][2]float64 `json:"progress"`
-		Autoplay *bool                             `json:"autoplay"`
-		Recents  *[]string                         `json:"recents"`
-		Source   *string                           `json:"source"`
+		History   *[]HistoryEntry                   `json:"history"`
+		Progress  *map[string]map[string][2]float64 `json:"progress"`
+		Autoplay  *bool                             `json:"autoplay"`
+		Recents   *[]string                         `json:"recents"`
+		Source    *string                           `json:"source"`
+		Watchlist *[]WatchlistEntry                 `json:"watchlist"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -154,7 +168,32 @@ func (s *server) handleUserPost(w http.ResponseWriter, r *http.Request) {
 			u.source = v
 		}
 	}
+	if body.Watchlist != nil {
+		u.watchlist = dedupeWatchlist(*body.Watchlist)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// dedupeWatchlist drops entries without a provider or animeId, keeps the first
+// entry for each provider+animeId pair and caps the list at maxWatchlist entries.
+func dedupeWatchlist(entries []WatchlistEntry) []WatchlistEntry {
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]WatchlistEntry, 0, min(len(entries), maxWatchlist))
+	for _, e := range entries {
+		if e.Provider == "" || e.AnimeID == "" {
+			continue
+		}
+		key := e.Provider + "\x00" + e.AnimeID
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, e)
+		if len(out) == maxWatchlist {
+			break
+		}
+	}
+	return out
 }
 
 // handleUserDelete clears all of the viewer's state. Single-entry removal
@@ -168,5 +207,6 @@ func (s *server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	u.progress = map[string]map[string][2]float64{}
 	u.recents = nil
 	u.source = ""
+	u.watchlist = nil
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

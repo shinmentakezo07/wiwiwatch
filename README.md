@@ -66,9 +66,9 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min). Optional `&title=` on streaming providers merges AniList per-episode thumbnails by title match (failures silent, cached 10 min) |
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
-| `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source}` keyed by the anonymous `kaze_uid` cookie (sets it when missing) |
-| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`); body ≤1 MiB |
-| `DELETE /api/user` | Clear history, progress, recents and catalog source |
+| `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source, watchlist}` keyed by the anonymous `kaze_uid` cookie (sets it when missing) |
+| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`), `watchlist` (≤100 entries, deduped by `provider`+`animeId`, empty `provider`/`animeId` skipped); body ≤1 MiB |
+| `DELETE /api/user` | Clear history, progress, recents, catalog source and watchlist |
 | `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
 | `GET /` | Embedded test UI |
 
@@ -91,7 +91,9 @@ Normalized shapes (`internal/provider`):
               "episodeId": "1", "episodeNumber": 1, "progress": 42.5,
               "duration": 1440, "updatedAt": 1700000000000}],
  "progress": {"anilist": {"1": [42.5, 1440]}},
- "autoplay": true, "recents": ["naruto"], "source": "anilist"}
+ "autoplay": true, "recents": ["naruto"], "source": "anilist",
+ "watchlist": [{"provider": "anilist", "animeId": "20", "title": "Naruto",
+                "image": "https://…/poster.jpg"}]}
 ```
 
 `episode.image` is optional: streaming providers leave it empty and the gateway
@@ -118,7 +120,8 @@ merges it from AniList when the request includes the title (see above).
    sources; opening a title on one of them automatically resolves its
    streaming providers via `GET /api/match?title=…&providers=<streaming>`
    and jumps to the first one that carries it, keeping every streaming
-   provider as a selectable tab.
+   provider as a selectable tab. An "Add to list" toggle saves the title to
+   the viewer's server-side watchlist (`/api/user` `watchlist`).
 3. Pick a provider tab → episodes load for that provider (filter/sort, watched
    markers, Continue/Start button; per-episode thumbnails are merged from
    AniList by title match).
@@ -144,10 +147,13 @@ merges it from AniList when the request includes the title (see above).
 
 ### Viewer state
 
-History, per-episode progress, the autoplay-next toggle, recent searches and
-the catalog source preference live **server-side in memory**
+History, per-episode progress, the autoplay-next toggle, recent searches, the
+catalog source preference and the watchlist live **server-side in memory**
 (`internal/api/userdata.go`), keyed by an anonymous `HttpOnly` `kaze_uid`
-cookie (1 year). The SPA hydrates from `GET /api/user` on load and debounces
+cookie (1 year). The watchlist holds up to 100 entries
+(`{provider, animeId, title, image?}`), deduplicated by `provider`+`animeId`
+(keeping the first occurrence, entries missing `provider` or `animeId`
+skipped); `DELETE /api/user` clears it along with the other state. The SPA hydrates from `GET /api/user` on load and debounces
 mutations to `POST /api/user` (700 ms, `keepalive`); the browser stores nothing
 persistent, only `sessionStorage` navigation handoff. Restarting the server
 clears viewer state; it is not shared across multiple processes.
