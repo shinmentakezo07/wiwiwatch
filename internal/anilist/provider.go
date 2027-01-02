@@ -12,7 +12,7 @@ import (
 
 type Provider struct{ C *Client }
 
-func NewProvider() *Provider { return &Provider{C: NewClient()} }
+func NewProvider() *Provider { return &Provider{C: SharedClient()} }
 
 func (p *Provider) Info() provider.Info {
 	return provider.Info{
@@ -185,14 +185,15 @@ func (p *Provider) Episodes(ctx context.Context, id string, opts url.Values) ([]
 	query := `query ($id:Int){
 	  Media(id:$id,type:ANIME){
 	    episodes
-	    streamingEpisodes{ title }
+	    streamingEpisodes{ title thumbnail }
 	  }
 	}`
 	var out struct {
 		Media struct {
 			Episodes          int `json:"episodes"`
 			StreamingEpisodes []struct {
-				Title string `json:"title"`
+				Title     string `json:"title"`
+				Thumbnail string `json:"thumbnail"`
 			} `json:"streamingEpisodes"`
 		} `json:"Media"`
 	}
@@ -209,12 +210,15 @@ func (p *Provider) Episodes(ctx context.Context, id string, opts url.Values) ([]
 	eps := make([]provider.Episode, 0, n)
 	for i := 1; i <= n; i++ {
 		title := fmt.Sprintf("Episode %d", i)
+		image := ""
 		if i <= len(out.Media.StreamingEpisodes) {
-			if t := episodeTitle(out.Media.StreamingEpisodes[i-1].Title); t != "" {
+			se := out.Media.StreamingEpisodes[i-1]
+			if t := episodeTitle(se.Title); t != "" {
 				title = t
 			}
+			image = se.Thumbnail
 		}
-		eps = append(eps, provider.Episode{Number: i, ID: strconv.Itoa(i), Title: title})
+		eps = append(eps, provider.Episode{Number: i, ID: strconv.Itoa(i), Title: title, Image: image})
 	}
 	return eps, nil
 }

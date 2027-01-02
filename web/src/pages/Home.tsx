@@ -11,6 +11,7 @@ import {
   loadHistory,
   removeHistory,
   saveAnimeMeta,
+  userReady,
   type HistoryEntry,
 } from '../lib/storage'
 import type { UnifiedResult } from '../lib/types'
@@ -270,6 +271,10 @@ function Hero({ state }: { state: CatalogState }) {
 
 function ContinueRow() {
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory())
+  // History lives server-side now; re-read once hydration lands.
+  useEffect(() => {
+    userReady().then(() => setHistory(loadHistory()))
+  }, [])
   if (history.length === 0) return null
 
   const remove = (entry: HistoryEntry) => {

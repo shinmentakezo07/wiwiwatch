@@ -172,7 +172,7 @@ func TestSearchEmptyQuery(t *testing.T) {
 func TestEpisodesFromStreamingEpisodes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"data":{"Media":{"streamingEpisodes":[
-			{"title":"Episode 1 - Romance","thumbnail":null},
+			{"title":"Episode 1 - Romance","thumbnail":"https://example.com/ep1.jpg"},
 			{"title":"Episode 2 - Stray Dog Strut","thumbnail":null}]}}}`)
 	}))
 	defer srv.Close()
@@ -184,10 +184,10 @@ func TestEpisodesFromStreamingEpisodes(t *testing.T) {
 	if len(eps) != 2 {
 		t.Fatalf("want 2 episodes, got %+v", eps)
 	}
-	if eps[0].Number != 1 || eps[0].Title != "Romance" {
+	if eps[0].Number != 1 || eps[0].Title != "Romance" || eps[0].Image != "https://example.com/ep1.jpg" {
 		t.Errorf("eps[0] = %+v", eps[0])
 	}
-	if eps[1].Number != 2 || eps[1].Title != "Stray Dog Strut" {
+	if eps[1].Number != 2 || eps[1].Title != "Stray Dog Strut" || eps[1].Image != "" {
 		t.Errorf("eps[1] = %+v", eps[1])
 	}
 }

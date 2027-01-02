@@ -22,8 +22,10 @@ import (
 	"aniwatchproxy/internal/httpx"
 )
 
+// Base is the site's JSON API root; a var so tests can point it at httptest.
+var Base = "https://aniwatchtv.ro/wp-json/v1/otakuthemes/"
+
 const (
-	Base      = "https://aniwatchtv.ro/wp-json/v1/otakuthemes/"
 	Referer   = "https://aniwatchtv.ro/"
 	UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )

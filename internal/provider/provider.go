@@ -39,6 +39,9 @@ type Episode struct {
 	ID     string `json:"id"`
 	Title  string `json:"title"`
 	URL    string `json:"url,omitempty"`
+	// Image is an optional per-episode thumbnail. Most providers don't supply
+	// one; AniList exposes it via streamingEpisodes.thumbnail.
+	Image string `json:"image,omitempty"`
 }
 
 type Server struct {

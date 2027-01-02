@@ -13,11 +13,152 @@ export interface HistoryEntry {
   updatedAt: number
 }
 
-const HISTORY_KEY = 'kaze.history.v1'
-const PROGRESS_PREFIX = 'kaze.progress.v1.'
-const AUTOPLAY_KEY = 'kaze.autoplayNext.v1'
-const ANIME_PREFIX = 'kaze.anime.v1.'
-const WATCH_PREFIX = 'kaze.watch.v1.'
+// Per-viewer state (history, progress, autoplay, recent searches) lives on the
+// server, keyed by an anonymous cookie. This module keeps a local copy for
+// synchronous reads and flushes mutations to POST /api/user, debounced — the
+// browser stores nothing persistent. sessionStorage below is per-tab
+// navigation handoff only, cleared when the tab closes.
+
+type ProgressStore = Record<string, Record<string, [number, number]>>
+
+interface UserState {
+  history: HistoryEntry[]
+  progress: ProgressStore
+  autoplay: boolean
+  recents: string[]
+}
+
+const state: UserState = { history: [], progress: {}, autoplay: true, recents: [] }
+
+let hydrated = false
+const ready: Promise<void> = fetch('/api/user')
+  .then((r) => (r.ok ? r.json() : null))
+  .then((u: UserState | null) => {
+    if (!u) return
+    if (Array.isArray(u.history)) state.history = u.history
+    if (u.progress && typeof u.progress === 'object') state.progress = u.progress
+    if (typeof u.autoplay === 'boolean') state.autoplay = u.autoplay
+    if (Array.isArray(u.recents)) state.recents = u.recents
+  })
+  .catch(() => {
+    // Server unreachable — reads return local defaults until it comes back.
+  })
+  .finally(() => {
+    hydrated = true
+  })
+
+// userReady resolves once the first /api/user fetch has settled; consumers
+// re-read the store after it so a hard load still shows saved state.
+export function userReady(): Promise<void> {
+  return ready
+}
+
+export function isUserReady(): boolean {
+  return hydrated
+}
+
+const dirty = { history: false, progress: false, autoplay: false, recents: false }
+let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleFlush() {
+  if (flushTimer) clearTimeout(flushTimer)
+  flushTimer = setTimeout(flush, 700)
+}
+
+function flush() {
+  flushTimer = undefined
+  const body: Record<string, unknown> = {}
+  const keys = ['history', 'progress', 'autoplay', 'recents'] as const
+  for (const k of keys) {
+    if (dirty[k]) {
+      dirty[k] = false
+      body[k] = state[k]
+    }
+  }
+  if (Object.keys(body).length === 0) return
+  fetch('/api/user', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    keepalive: true,
+  }).catch(() => {
+    // Best effort: re-mark what failed so the next mutation retries it.
+    for (const k of keys) if (k in body) dirty[k] = true
+  })
+}
+
+export function loadHistory(): HistoryEntry[] {
+  return [...state.history].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+export function upsertHistory(entry: HistoryEntry): void {
+  const rest = state.history.filter(
+    (h) => !(h.provider === entry.provider && h.animeId === entry.animeId),
+  )
+  state.history = [entry, ...rest].slice(0, 20)
+  dirty.history = true
+  scheduleFlush()
+}
+
+export function removeHistory(provider: string, animeId: string): void {
+  state.history = state.history.filter(
+    (h) => !(h.provider === provider && h.animeId === animeId),
+  )
+  dirty.history = true
+  scheduleFlush()
+}
+
+export function getProgress(
+  provider: string,
+  episodeId: string,
+): { time: number; duration: number } | null {
+  const p = state.progress[provider]?.[episodeId]
+  return p ? { time: p[0], duration: p[1] } : null
+}
+
+// loadProgressMap reads every stored episode position for one provider in a
+// single pass so pages with 1000+ episodes don't loop storage per episode.
+export function loadProgressMap(provider: string): Map<string, { time: number; duration: number }> {
+  const map = new Map<string, { time: number; duration: number }>()
+  const by = state.progress[provider]
+  if (by) for (const id in by) map.set(id, { time: by[id][0], duration: by[id][1] })
+  return map
+}
+
+export function saveProgress(
+  provider: string,
+  episodeId: string,
+  time: number,
+  duration: number,
+): void {
+  ;(state.progress[provider] ??= {})[episodeId] = [time, duration]
+  dirty.progress = true
+  scheduleFlush()
+}
+
+export function loadAutoplayNext(): boolean {
+  return state.autoplay
+}
+
+export function saveAutoplayNext(on: boolean): void {
+  state.autoplay = on
+  dirty.autoplay = true
+  scheduleFlush()
+}
+
+export function loadRecents(): string[] {
+  return [...state.recents]
+}
+
+export function rememberSearch(q: string): string[] {
+  state.recents = [q, ...state.recents.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(
+    0,
+    6,
+  )
+  dirty.recents = true
+  scheduleFlush()
+  return [...state.recents]
+}
 
 function read<T>(storage: Storage, key: string, fallback: T): T {
   try {
@@ -32,76 +173,12 @@ function write(storage: Storage, key: string, value: unknown): void {
   try {
     storage.setItem(key, JSON.stringify(value))
   } catch {
-    // Storage full or blocked — history is a convenience, never required.
+    // Storage blocked — navigation handoff is a convenience, never required.
   }
 }
 
-export function loadHistory(): HistoryEntry[] {
-  return read<HistoryEntry[]>(localStorage, HISTORY_KEY, []).sort(
-    (a, b) => b.updatedAt - a.updatedAt,
-  )
-}
-
-export function upsertHistory(entry: HistoryEntry): void {
-  const rest = loadHistory().filter(
-    (h) => !(h.provider === entry.provider && h.animeId === entry.animeId),
-  )
-  write(localStorage, HISTORY_KEY, [entry, ...rest].slice(0, 20))
-}
-
-export function removeHistory(provider: string, animeId: string): void {
-  write(
-    localStorage,
-    HISTORY_KEY,
-    loadHistory().filter((h) => !(h.provider === provider && h.animeId === animeId)),
-  )
-}
-
-export function getProgress(
-  provider: string,
-  episodeId: string,
-): { time: number; duration: number } | null {
-  return read<{ time: number; duration: number } | null>(
-    localStorage,
-    `${PROGRESS_PREFIX}${provider}:${episodeId}`,
-    null,
-  )
-}
-
-// loadProgressMap reads every stored episode position for one provider in a
-// single pass so pages with 1000+ episodes don't parse storage per episode.
-export function loadProgressMap(provider: string): Map<string, { time: number; duration: number }> {
-  const prefix = `${PROGRESS_PREFIX}${provider}:`
-  const map = new Map<string, { time: number; duration: number }>()
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i)
-      if (!key?.startsWith(prefix)) continue
-      const value = read<{ time: number; duration: number } | null>(localStorage, key, null)
-      if (value) map.set(key.slice(prefix.length), value)
-    }
-  } catch {
-    // Storage blocked — nothing to show.
-  }
-  return map
-}
-
-export function saveProgress(
-  provider: string,
-  episodeId: string,
-  time: number,
-  duration: number,
-): void {
-  write(localStorage, `${PROGRESS_PREFIX}${provider}:${episodeId}`, { time, duration })
-}
-
-export function loadAutoplayNext(): boolean {
-  return read<boolean>(localStorage, AUTOPLAY_KEY, true)
-}
-
-export function saveAutoplayNext(on: boolean): void {
-  write(localStorage, AUTOPLAY_KEY, on)
-}
+const ANIME_PREFIX = 'kaze.anime.v1.'
+const WATCH_PREFIX = 'kaze.watch.v1.'
 
 export function saveAnimeMeta(provider: string, id: string, item: UnifiedResult): void {
   write(sessionStorage, `${ANIME_PREFIX}${provider}:${id}`, item)

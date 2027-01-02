@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
 	"aniwatchproxy/internal/cache"
@@ -96,6 +97,7 @@ type Provider struct {
 
 	aw fallbackProvider
 	an fallbackProvider
+	al *anilist.Provider
 }
 
 func NewProvider() *Provider {

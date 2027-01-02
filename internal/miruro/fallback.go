@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"aniwatchproxy/internal/anilist"
 	"aniwatchproxy/internal/aniwatch"
 	"aniwatchproxy/internal/aniyan"
 	"aniwatchproxy/internal/cache"
@@ -254,61 +255,32 @@ func (p *Provider) anilistByID(ctx context.Context, id string) (anilistMedia, er
 	return data.Media, nil
 }
 
+// anilistProvider reuses the dedicated anilist provider (and its shared
+// client), so miruro's AniList-backed catalog doesn't hit AniList twice.
+func (p *Provider) anilistProvider() *anilist.Provider {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.al == nil {
+		p.al = anilist.NewProvider()
+	}
+	return p.al
+}
+
 // Catalog serves trending/popular/latest/upcoming/top lists from AniList,
 // which works even when miruro.to itself is Cloudflare-blocked. Results are
 // AniList-keyed, matching the provider's search fallback IDs.
 func (p *Provider) Catalog(ctx context.Context, section string, opts url.Values) (provider.SearchPage, error) {
-	page, perPage := provider.PageOpts(opts, 50)
-	sort := "TRENDING_DESC"
-	extra := ""
-	switch strings.ToLower(section) {
-	case "popular":
-		sort = "POPULARITY_DESC"
-	case "latest", "new":
-		sort = "START_DATE_DESC"
-	case "upcoming":
-		sort = "POPULARITY_DESC"
-		extra = ", status: NOT_YET_RELEASED"
-	case "top":
-		sort = "SCORE_DESC"
-	}
-	q := fmt.Sprintf(`query ($page: Int, $perPage: Int) {
-	  Page(page: $page, perPage: $perPage) {
-	    pageInfo { hasNextPage }
-	    media(type: ANIME, isAdult: false, sort: [%s]%s) {
-	      id title { english romaji native } coverImage { large } format status seasonYear episodes
-	      description(asHtml: false) genres
-	    }
-	  }
-	}`, sort, extra)
-	var data struct {
-		Page struct {
-			PageInfo struct {
-				HasNextPage bool `json:"hasNextPage"`
-			} `json:"pageInfo"`
-			Media []anilistMedia `json:"media"`
-		} `json:"Page"`
-	}
-	if err := p.anilistQuery(ctx, q, map[string]any{"page": page, "perPage": perPage}, &data); err != nil {
+	page, err := p.anilistProvider().Catalog(ctx, section, opts)
+	if err != nil {
 		return provider.SearchPage{}, err
 	}
-	out := make([]provider.SearchResult, 0, len(data.Page.Media))
-	for _, m := range data.Page.Media {
-		id := strconv.Itoa(m.ID)
-		out = append(out, provider.SearchResult{
-			ID:          id,
-			Title:       m.DisplayTitle(),
-			URL:         pBaseWatch + id,
-			Image:       m.CoverImage.Large,
-			Format:      m.Format,
-			Status:      m.Status,
-			Year:        m.SeasonYear,
-			Episodes:    m.Episodes,
-			Description: m.Description,
-			Genres:      m.Genres,
-		})
+	out := make([]provider.SearchResult, len(page.Results))
+	for i, r := range page.Results {
+		r.URL = pBaseWatch + r.ID
+		out[i] = r
 	}
-	return provider.SearchPage{Results: out, Page: page, PerPage: perPage, HasMore: data.Page.PageInfo.HasNextPage}, nil
+	page.Results = out
+	return page, nil
 }
 
 // ---------- cross-provider title matching ----------
