@@ -8,6 +8,7 @@ package jikan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,6 +36,46 @@ var (
 	respCache  = cache.New[json.RawMessage](500, 5*time.Minute)
 	respFlight cache.Group[json.RawMessage]
 )
+
+// Circuit breaker (same shape as miruro's): unified search/catalog fan-out
+// waits for every provider, and a blackholed Jikan origin burns the full 20s
+// client timeout per call. After breakerThreshold consecutive network
+// failures, fail fast until the cooldown allows a probe.
+const (
+	breakerThreshold = 3
+	breakerCooldown  = 5 * time.Minute
+)
+
+var (
+	errOriginDead = errors.New("jikan: origin unreachable (circuit breaker)")
+	breaker       struct {
+		sync.Mutex
+		fails     int
+		deadUntil time.Time
+	}
+)
+
+func originAlive() bool {
+	breaker.Lock()
+	defer breaker.Unlock()
+	return breaker.deadUntil.IsZero() || time.Now().After(breaker.deadUntil)
+}
+
+// markResult tracks consecutive network failures; any completed HTTP
+// exchange (even a 429/500) means the origin is reachable.
+func markResult(netErr bool) {
+	breaker.Lock()
+	defer breaker.Unlock()
+	if !netErr {
+		breaker.fails = 0
+		return
+	}
+	breaker.fails++
+	if breaker.fails >= breakerThreshold {
+		breaker.deadUntil = time.Now().Add(breakerCooldown)
+		breaker.fails = 0
+	}
+}
 
 type Client struct {
 	Base string
@@ -115,6 +156,9 @@ func (c *Client) fetch(ctx context.Context, path string) (json.RawMessage, error
 }
 
 func (c *Client) get(ctx context.Context, path string) (int, http.Header, []byte, error) {
+	if !originAlive() {
+		return 0, nil, nil, errOriginDead
+	}
 	if c.sem != nil {
 		select {
 		case c.sem <- struct{}{}:
@@ -131,8 +175,10 @@ func (c *Client) get(ctx context.Context, path string) (int, http.Header, []byte
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		markResult(true)
 		return 0, nil, nil, err
 	}
+	markResult(false)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
