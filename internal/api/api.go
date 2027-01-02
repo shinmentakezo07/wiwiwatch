@@ -30,6 +30,7 @@ import (
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/hls"
 	"aniwatchproxy/internal/httpx"
+	"aniwatchproxy/internal/jikan"
 	"aniwatchproxy/internal/miruro"
 	"aniwatchproxy/internal/provider"
 	"aniwatchproxy/internal/reanime"
@@ -357,6 +358,7 @@ func New() http.Handler {
 			"aniwatch": aniwatch.NewProvider(),
 			"aniyan":   aniyan.NewProvider(),
 			"anilist":  anilist.NewProvider(),
+			"jikan":    jikan.NewProvider(),
 			"miruro":   miruro.NewProvider(),
 			"reanime":  reanime.NewProvider(),
 		},

@@ -37,6 +37,7 @@ type userData struct {
 	progress map[string]map[string][2]float64 // provider -> episodeId -> {time, duration}
 	autoplay bool
 	recents  []string
+	source   string // catalog source preference: "", "anilist" or "jikan"
 }
 
 type userStore struct {
@@ -108,6 +109,7 @@ func (s *server) handleUserGet(w http.ResponseWriter, r *http.Request) {
 		"progress": u.progress,
 		"autoplay": u.autoplay,
 		"recents":  u.recents,
+		"source":   u.source,
 	})
 }
 
@@ -117,6 +119,7 @@ func (s *server) handleUserPost(w http.ResponseWriter, r *http.Request) {
 		Progress *map[string]map[string][2]float64 `json:"progress"`
 		Autoplay *bool                             `json:"autoplay"`
 		Recents  *[]string                         `json:"recents"`
+		Source   *string                           `json:"source"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -145,6 +148,12 @@ func (s *server) handleUserPost(w http.ResponseWriter, r *http.Request) {
 		}
 		u.recents = *body.Recents
 	}
+	if body.Source != nil {
+		switch v := *body.Source; v {
+		case "", "anilist", "jikan":
+			u.source = v
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -158,5 +167,6 @@ func (s *server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	u.history = nil
 	u.progress = map[string]map[string][2]float64{}
 	u.recents = nil
+	u.source = ""
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
