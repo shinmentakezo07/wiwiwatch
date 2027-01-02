@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+*.har
+web/node_modules
+web/tsconfig.tsbuildinfo
+.playwright-mcp
+.ruff_cache
+internal/api/web/dist

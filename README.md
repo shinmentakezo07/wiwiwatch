@@ -33,6 +33,23 @@ npm run dev                    # http://localhost:5173
 npm run build                  # writes internal/api/web/dist (embedded by go build)
 ```
 
+## Docker / Railway
+
+The repo ships a multi-stage `Dockerfile` (Node → Go → Alpine runtime) and a
+`.dockerignore`. The image builds the SPA from source and embeds it, so no
+pre-built assets are needed.
+
+```bash
+docker build -t stream-gateway .
+docker run -p 8080:8080 stream-gateway
+```
+
+On Railway (or any Docker host): just point the service at the repo — Railway
+detects the `Dockerfile` automatically. The server reads `PORT` and binds
+`0.0.0.0`, so platform-injected ports work without changes. Optional env vars
+(`HLS_ALLOWED_HOSTS`, `HLS_TRUST_PROXY`, upstream bases/cookies — see
+[Environment](#environment)) can be set in the platform dashboard.
+
 ## Gateway API
 
 Provider is a path segment: `/api/{provider}/…`.
