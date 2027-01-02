@@ -174,12 +174,15 @@ func (s *server) handleUserPost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// dedupeWatchlist keeps the first entry for each provider+animeId pair and
-// caps the list at maxWatchlist entries.
+// dedupeWatchlist drops entries without a provider or animeId, keeps the first
+// entry for each provider+animeId pair and caps the list at maxWatchlist entries.
 func dedupeWatchlist(entries []WatchlistEntry) []WatchlistEntry {
 	seen := make(map[string]struct{}, len(entries))
 	out := make([]WatchlistEntry, 0, min(len(entries), maxWatchlist))
 	for _, e := range entries {
+		if e.Provider == "" || e.AnimeID == "" {
+			continue
+		}
 		key := e.Provider + "\x00" + e.AnimeID
 		if _, ok := seen[key]; ok {
 			continue

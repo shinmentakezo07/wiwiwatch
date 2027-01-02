@@ -970,10 +970,13 @@ func TestUserStateRoundTrip(t *testing.T) {
 	}
 }
 
-func TestUserWatchlistDedupeAndCap(t *testing.T) {
+func TestUserWatchlistRoundTrip(t *testing.T) {
 	h := New()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status=%d", rec.Code)
+	}
 	cookie := ""
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == "kaze_uid" {
@@ -982,6 +985,9 @@ func TestUserWatchlistDedupeAndCap(t *testing.T) {
 	}
 	if cookie == "" {
 		t.Fatal("no kaze_uid cookie set")
+	}
+	if !strings.Contains(rec.Body.String(), `"watchlist":null`) {
+		t.Errorf("empty state missing watchlist field: %s", rec.Body.String())
 	}
 	post := func(body string) {
 		t.Helper()
@@ -1011,12 +1017,14 @@ func TestUserWatchlistDedupeAndCap(t *testing.T) {
 		return state.Watchlist
 	}
 
-	// Duplicates collapse on provider+animeId, keeping the first entry;
-	// the same animeId under another provider stays a distinct entry.
+	// Duplicates collapse on provider+animeId keeping the first entry; the same
+	// animeId under another provider stays distinct; empty keys are skipped.
 	post(`{"watchlist":[
 		{"provider":"anilist","animeId":"20","title":"Naruto","image":"https://img/n.jpg"},
 		{"provider":"anilist","animeId":"20","title":"Duplicate"},
-		{"provider":"aniwatch","animeId":"20","title":"Naruto"}
+		{"provider":"aniwatch","animeId":"20","title":"Naruto"},
+		{"provider":"","animeId":"1","title":"No provider"},
+		{"provider":"anilist","animeId":"","title":"No animeId"}
 	]}`)
 	list := get()
 	if len(list) != 2 {
@@ -1049,5 +1057,17 @@ func TestUserWatchlistDedupeAndCap(t *testing.T) {
 	}
 	if list[0].AnimeID != "0" || list[len(list)-1].AnimeID != "99" {
 		t.Errorf("unexpected capped watchlist bounds: first=%+v last=%+v", list[0], list[len(list)-1])
+	}
+
+	// DELETE clears the watchlist.
+	req := httptest.NewRequest(http.MethodDelete, "/api/user", nil)
+	req.Header.Set("Cookie", "kaze_uid="+cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete status=%d", rec.Code)
+	}
+	if list = get(); len(list) != 0 {
+		t.Errorf("watchlist not cleared: %+v", list)
 	}
 }

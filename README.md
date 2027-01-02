@@ -67,7 +67,7 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
 | `GET /api/user` | Viewer state `{history, progress, autoplay, recents, source, watchlist}` keyed by the anonymous `kaze_uid` cookie (sets it when missing) |
-| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`), `watchlist` (≤100 entries, deduped by `provider`+`animeId`); body ≤1 MiB |
+| `POST /api/user` | Update any subset of `history` (≤20), `progress`, `autoplay`, `recents` (≤6), `source` (`""`, `"anilist"`, `"jikan"`), `watchlist` (≤100 entries, deduped by `provider`+`animeId`, empty `provider`/`animeId` skipped); body ≤1 MiB |
 | `DELETE /api/user` | Clear history, progress, recents, catalog source and watchlist |
 | `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |
 | `GET /` | Embedded test UI |
@@ -152,8 +152,8 @@ catalog source preference and the watchlist live **server-side in memory**
 (`internal/api/userdata.go`), keyed by an anonymous `HttpOnly` `kaze_uid`
 cookie (1 year). The watchlist holds up to 100 entries
 (`{provider, animeId, title, image?}`), deduplicated by `provider`+`animeId`
-(keeping the first occurrence); `DELETE /api/user` clears it along with the
-other state. The SPA hydrates from `GET /api/user` on load and debounces
+(keeping the first occurrence, entries missing `provider` or `animeId`
+skipped); `DELETE /api/user` clears it along with the other state. The SPA hydrates from `GET /api/user` on load and debounces
 mutations to `POST /api/user` (700 ms, `keepalive`); the browser stores nothing
 persistent, only `sessionStorage` navigation handoff. Restarting the server
 clears viewer state; it is not shared across multiple processes.
