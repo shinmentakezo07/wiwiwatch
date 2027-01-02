@@ -44,7 +44,7 @@ Provider is a path segment: `/api/{provider}/…`.
 | `GET /api/catalog?section=…` | Unified catalog browse (`trending`, `popular`, `latest`, `upcoming`, `new`, `top`), deduped across providers; `providers=a,b`, `page`, `per_page` |
 | `GET /api/{provider}/search?q=…` | Search anime by name → `{results, page, hasMore, total, …}` (`page`, `per_page`) |
 | `GET /api/{provider}/catalog?section=…` | Single-provider catalog section (same paging fields) |
-| `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min) |
+| `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min). Optional `&title=` on streaming providers merges AniList per-episode thumbnails by title match (failures silent, cached 10 min) |
 | `GET /api/{provider}/servers/{episodeId}` | Normalized server list (with optional `headers`) |
 | `GET /api/{provider}/stream?url=…` | Resolve one server entry to `{source,type,tracks,embed,headers,error}` |
 | `GET /api/hls?url=…&ref=…&org=…` | Shared HLS proxy: rewrites playlists and forwards `Referer`/`Origin` |

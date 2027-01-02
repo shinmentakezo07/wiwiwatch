@@ -61,9 +61,11 @@ type server struct {
 
 	searchCache  *cache.Cache[provider.SearchPage]
 	episodeCache *cache.Cache[[]provider.Episode]
+	thumbCache   *cache.Cache[map[int]string]
 
 	searchOnce  sync.Once
 	episodeOnce sync.Once
+	thumbOnce   sync.Once
 
 	// searchFlight/episodeFlight collapse concurrent identical cache-miss
 	// calls into one upstream request; see cachedSearch/cachedEpisodes.
@@ -198,6 +200,79 @@ func (s *server) episodeLists() *cache.Cache[[]provider.Episode] {
 		}
 	})
 	return s.episodeCache
+}
+
+// episodeThumbs lazily initializes the AniList thumbnail cache so
+// zero-value test servers still enrich.
+func (s *server) episodeThumbs() *cache.Cache[map[int]string] {
+	s.thumbOnce.Do(func() {
+		if s.thumbCache == nil {
+			s.thumbCache = cache.New[map[int]string](500, episodeCacheTTL)
+		}
+	})
+	return s.thumbCache
+}
+
+// enrichThumbnails fills Episode.Image from AniList per-episode thumbnails,
+// matched by title (episode numbers align within a confident title match).
+// Streaming providers have no thumbnail source of their own, so AniList is
+// the unified source for all of them; anilist responses already carry
+// images. Lookup failures are silent and cached too — thumbnails are
+// cosmetic and must never fail the episode list.
+func (s *server) enrichThumbnails(ctx context.Context, eps []provider.Episode, title string) {
+	key := titlematch.Norm(title)
+	if key == "" || len(eps) == 0 {
+		return
+	}
+	imgs, ok := s.episodeThumbs().Get(key)
+	if !ok {
+		imgs = s.fetchThumbnails(ctx, title)
+		s.episodeThumbs().Put(key, imgs)
+	}
+	for i := range eps {
+		if eps[i].Image == "" {
+			eps[i].Image = imgs[eps[i].Number]
+		}
+	}
+}
+
+// fetchThumbnails resolves title → AniList media → episode number → image.
+// Mirrors miruro's fallback matching: strict titlematch.Score, then
+// PrefixScore as a last resort.
+func (s *server) fetchThumbnails(ctx context.Context, title string) map[int]string {
+	none := map[int]string{}
+	al, ok := s.providers["anilist"]
+	if !ok {
+		return none
+	}
+	page, err := al.Search(ctx, title, nil)
+	if err != nil {
+		return none
+	}
+	bestID, best := "", 0
+	for _, r := range page.Results {
+		sc := titlematch.Score(title, r.Title)
+		if sc < 50 {
+			sc = titlematch.PrefixScore(title, r.Title)
+		}
+		if sc > best {
+			best, bestID = sc, r.ID
+		}
+	}
+	if best < 45 {
+		return none
+	}
+	eps, err := al.Episodes(ctx, bestID, nil)
+	if err != nil {
+		return none
+	}
+	imgs := make(map[int]string, len(eps))
+	for _, ep := range eps {
+		if ep.Image != "" {
+			imgs[ep.Number] = ep.Image
+		}
+	}
+	return imgs
 }
 
 // cachedSearch wraps a provider's Search with a 10-minute in-memory cache.
@@ -775,6 +850,11 @@ func (s *server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	// ?title= asks the gateway to merge AniList thumbnails into any
+	// provider's episode list (cachedEpisodes already returned a copy).
+	if title := r.URL.Query().Get("title"); title != "" && name != "anilist" {
+		s.enrichThumbnails(r.Context(), episodes, title)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"provider": name, "animeId": id, "episodes": episodes})
 }

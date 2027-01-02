@@ -75,7 +75,7 @@ export function Watch() {
     setEpisodesLoading(true)
     setEpisodesError(null)
     api
-      .episodes(provider, animeId, { slug }, ctrl.signal)
+      .episodes(provider, animeId, { slug, title: item?.title }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
         setEpisodes(res.episodes)

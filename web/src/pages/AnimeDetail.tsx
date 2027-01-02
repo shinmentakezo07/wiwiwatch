@@ -36,6 +36,150 @@ import { cx, formatStatus, orderedProviders, plainText, providerMeta } from '../
 type EpisodeView = 'grid' | 'list'
 type StatusFilter = 'all' | 'unwatched' | 'watched'
 
+// EpisodeTile renders one card in the grid layout. Its thumbnail state is
+// local so a broken image on one episode never affects its siblings.
+function EpisodeTile({
+  ep,
+  pct,
+  isContinue,
+  delay,
+  onPlay,
+}: {
+  ep: Episode
+  pct?: number
+  isContinue: boolean
+  delay: number
+  onPlay: () => void
+}) {
+  const [thumbFailed, setThumbFailed] = useState(false)
+  const showThumb = Boolean(ep.image) && !thumbFailed
+
+  return (
+    <button
+      type="button"
+      onClick={onPlay}
+      style={{ animationDelay: `${delay}ms` }}
+      className={cx(
+        'group relative flex animate-fade-up items-center gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left ring-1 transition duration-200 ease-settle active:scale-[0.99]',
+        isContinue
+          ? 'bg-iris-500/15 ring-iris-400/40 hover:bg-iris-500/25'
+          : 'bg-white/[0.04] ring-white/5 hover:bg-white/10 hover:ring-white/15',
+      )}
+    >
+      <span className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-ink-800 ring-1 ring-white/5 transition duration-200 ease-settle group-hover:ring-white/20">
+        {showThumb && (
+          <img
+            src={ep.image}
+            alt=""
+            aria-hidden
+            loading="lazy"
+            onError={() => setThumbFailed(true)}
+            className="absolute inset-0 h-full w-full object-cover opacity-60 transition duration-200 ease-settle group-hover:opacity-85"
+          />
+        )}
+        <span className="relative font-display text-xs font-bold text-mist-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
+          {ep.number || '–'}
+        </span>
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="block truncate text-sm font-medium text-mist-100">
+            {ep.title || `Episode ${ep.number}`}
+          </span>
+          {isContinue && <Badge className="shrink-0">Up next</Badge>}
+        </span>
+        {pct !== undefined && (
+          <span className="mt-0.5 block text-[11px] text-mist-500">
+            {pct >= 100 ? 'Watched' : `${pct}% watched`}
+          </span>
+        )}
+      </span>
+      {pct !== undefined ? (
+        <Check className="h-4 w-4 shrink-0 text-mint-400" />
+      ) : (
+        <Play className="h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
+      )}
+      {pct !== undefined && (
+        <span className="absolute inset-x-0 bottom-0 h-0.5 bg-white/10">
+          <span
+            className="block h-full bg-mist-100 transition-[width] duration-300 ease-settle"
+            style={{ width: `${pct}%` }}
+          />
+        </span>
+      )}
+    </button>
+  )
+}
+
+// EpisodeRow renders one row in the dense list layout, with the same
+// self-contained thumbnail fallback behavior as EpisodeTile.
+function EpisodeRow({
+  ep,
+  pct,
+  isContinue,
+  delay,
+  bordered,
+  onPlay,
+}: {
+  ep: Episode
+  pct?: number
+  isContinue: boolean
+  delay: number
+  bordered: boolean
+  onPlay: () => void
+}) {
+  const [thumbFailed, setThumbFailed] = useState(false)
+  const showThumb = Boolean(ep.image) && !thumbFailed
+
+  return (
+    <button
+      type="button"
+      onClick={onPlay}
+      style={{ animationDelay: `${delay}ms` }}
+      className={cx(
+        'group relative flex animate-fade-up items-center gap-3 overflow-hidden px-3.5 py-2.5 text-left transition duration-200 ease-settle',
+        bordered && 'border-t border-white/5',
+        isContinue ? 'bg-iris-500/10 hover:bg-iris-500/20' : 'bg-white/[0.02] hover:bg-white/[0.07]',
+      )}
+    >
+      {pct !== undefined && (
+        <span
+          aria-hidden
+          className="absolute inset-y-0 left-0 bg-white/[0.05] transition-[width] duration-300 ease-settle"
+          style={{ width: `${pct}%` }}
+        />
+      )}
+      {showThumb && (
+        <span className="relative h-8 w-14 shrink-0 overflow-hidden rounded-md bg-ink-800 ring-1 ring-white/10">
+          <img
+            src={ep.image}
+            alt=""
+            aria-hidden
+            loading="lazy"
+            onError={() => setThumbFailed(true)}
+            className="h-full w-full object-cover"
+          />
+        </span>
+      )}
+      <span className="relative w-8 shrink-0 text-center font-display text-xs font-bold text-mist-400">
+        {ep.number || '–'}
+      </span>
+      <span className="relative min-w-0 flex-1 truncate text-sm font-medium text-mist-100">
+        {ep.title || `Episode ${ep.number}`}
+      </span>
+      {isContinue && <Badge className="relative shrink-0">Up next</Badge>}
+      {pct !== undefined && pct < 100 && (
+        <span className="relative shrink-0 text-[11px] text-mist-500">{pct}%</span>
+      )}
+      {pct !== undefined ? (
+        <Check className="relative h-4 w-4 shrink-0 text-mint-400" />
+      ) : (
+        <Play className="relative h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
+      )}
+    </button>
+  )
+}
+
 export function AnimeDetail() {
   const { provider = '', id = '' } = useParams()
   const location = useLocation()
@@ -76,7 +220,7 @@ export function AnimeDetail() {
     setError(null)
     setEpisodes([])
     api
-      .episodes(provider, id, { slug }, ctrl.signal)
+      .episodes(provider, id, { slug, title }, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setEpisodes(res.episodes)
       })
@@ -87,7 +231,7 @@ export function AnimeDetail() {
         if (!ctrl.signal.aborted) setLoading(false)
       })
     return () => ctrl.abort()
-  }, [provider, id, slug, nonce])
+  }, [provider, id, slug, title, nonce])
 
   // History/progress live server-side; re-read once hydration lands.
   const [userTick, setUserTick] = useState(0)
@@ -576,97 +720,30 @@ export function AnimeDetail() {
                 </div>
               ) : view === 'grid' ? (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {paged.map((ep, i) => {
-                    const pct = watched.get(ep.id)
-                    const isContinue = history?.episodeId === ep.id
-                    return (
-                      <button
-                        key={ep.id}
-                        type="button"
-                        onClick={() => playEpisode(ep)}
-                        style={{ animationDelay: `${Math.min(i, 12) * 28}ms` }}
-                        className={cx(
-                          'group relative flex animate-fade-up items-center gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left ring-1 transition duration-200 ease-settle active:scale-[0.99]',
-                          isContinue
-                            ? 'bg-iris-500/15 ring-iris-400/40 hover:bg-iris-500/25'
-                            : 'bg-white/[0.04] ring-white/5 hover:bg-white/10 hover:ring-white/15',
-                        )}
-                      >
-                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-ink-800 font-display text-xs font-bold text-mist-200 ring-1 ring-white/5 transition duration-200 ease-settle group-hover:ring-white/20">
-                          {ep.number || '–'}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center gap-1.5">
-                            <span className="block truncate text-sm font-medium text-mist-100">
-                              {ep.title || `Episode ${ep.number}`}
-                            </span>
-                            {isContinue && <Badge className="shrink-0">Up next</Badge>}
-                          </span>
-                          {pct !== undefined && (
-                            <span className="mt-0.5 block text-[11px] text-mist-500">
-                              {pct >= 100 ? 'Watched' : `${pct}% watched`}
-                            </span>
-                          )}
-                        </span>
-                        {pct !== undefined ? (
-                          <Check className="h-4 w-4 shrink-0 text-mint-400" />
-                        ) : (
-                          <Play className="h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
-                        )}
-                        {pct !== undefined && (
-                          <span className="absolute inset-x-0 bottom-0 h-0.5 bg-white/10">
-                            <span
-                              className="block h-full bg-mist-100 transition-[width] duration-300 ease-settle"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
+                  {paged.map((ep, i) => (
+                    <EpisodeTile
+                      key={ep.id}
+                      ep={ep}
+                      pct={watched.get(ep.id)}
+                      isContinue={history?.episodeId === ep.id}
+                      delay={Math.min(i, 12) * 28}
+                      onPlay={() => playEpisode(ep)}
+                    />
+                  ))}
                 </div>
               ) : (
                 <div className="flex flex-col overflow-hidden rounded-xl ring-1 ring-white/5">
-                  {paged.map((ep, i) => {
-                    const pct = watched.get(ep.id)
-                    const isContinue = history?.episodeId === ep.id
-                    return (
-                      <button
-                        key={ep.id}
-                        type="button"
-                        onClick={() => playEpisode(ep)}
-                        style={{ animationDelay: `${Math.min(i, 16) * 20}ms` }}
-                        className={cx(
-                          'group relative flex animate-fade-up items-center gap-3 overflow-hidden px-3.5 py-2.5 text-left transition duration-200 ease-settle',
-                          i > 0 && 'border-t border-white/5',
-                          isContinue ? 'bg-iris-500/10 hover:bg-iris-500/20' : 'bg-white/[0.02] hover:bg-white/[0.07]',
-                        )}
-                      >
-                        {pct !== undefined && (
-                          <span
-                            aria-hidden
-                            className="absolute inset-y-0 left-0 bg-white/[0.05] transition-[width] duration-300 ease-settle"
-                            style={{ width: `${pct}%` }}
-                          />
-                        )}
-                        <span className="relative w-8 shrink-0 text-center font-display text-xs font-bold text-mist-400">
-                          {ep.number || '–'}
-                        </span>
-                        <span className="relative min-w-0 flex-1 truncate text-sm font-medium text-mist-100">
-                          {ep.title || `Episode ${ep.number}`}
-                        </span>
-                        {isContinue && <Badge className="relative shrink-0">Up next</Badge>}
-                        {pct !== undefined && pct < 100 && (
-                          <span className="relative shrink-0 text-[11px] text-mist-500">{pct}%</span>
-                        )}
-                        {pct !== undefined ? (
-                          <Check className="relative h-4 w-4 shrink-0 text-mint-400" />
-                        ) : (
-                          <Play className="relative h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
-                        )}
-                      </button>
-                    )
-                  })}
+                  {paged.map((ep, i) => (
+                    <EpisodeRow
+                      key={ep.id}
+                      ep={ep}
+                      pct={watched.get(ep.id)}
+                      isContinue={history?.episodeId === ep.id}
+                      delay={Math.min(i, 16) * 20}
+                      bordered={i > 0}
+                      onPlay={() => playEpisode(ep)}
+                    />
+                  ))}
                 </div>
               )}
               {!error && !loading && visible.length > 0 && (
