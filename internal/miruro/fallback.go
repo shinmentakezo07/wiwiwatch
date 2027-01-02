@@ -55,19 +55,65 @@ func (p *Provider) aniyanProvider() fallbackProvider {
 }
 
 func (p *Provider) rememberTitle(id, title string) {
-	id, title = strings.TrimSpace(id), strings.TrimSpace(title)
-	if id == "" || title == "" {
+	p.rememberTitles(id, title)
+}
+
+// rememberTitles records the display title plus every known alias (AniList
+// english/romaji/native/synonyms) for cross-provider title matching.
+func (p *Provider) rememberTitles(id string, titles ...string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	cleaned := uniqueTitles(titles)
+	if len(cleaned) == 0 {
 		return
 	}
 	p.mu.Lock()
 	if p.titles == nil {
 		p.titles = map[string]string{}
 	}
+	if p.aliases == nil {
+		p.aliases = map[string][]string{}
+	}
 	if len(p.titles) >= 2000 {
 		p.titles = map[string]string{}
+		p.aliases = map[string][]string{}
 	}
-	p.titles[id] = title
+	if p.titles[id] == "" {
+		p.titles[id] = cleaned[0]
+	}
+	existing := p.aliases[id]
+	seen := make(map[string]bool, len(existing))
+	for _, t := range existing {
+		seen[strings.ToLower(t)] = true
+	}
+	for _, t := range cleaned {
+		if !seen[strings.ToLower(t)] {
+			existing = append(existing, t)
+			seen[strings.ToLower(t)] = true
+		}
+	}
+	p.aliases[id] = existing
 	p.mu.Unlock()
+}
+
+func uniqueTitles(titles []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(titles))
+	for _, t := range titles {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		k := strings.ToLower(t)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, t)
+	}
+	return out
 }
 
 func (p *Provider) titleFor(ctx context.Context, id string) string {
@@ -79,13 +125,40 @@ func (p *Provider) titleFor(ctx context.Context, id string) string {
 	}
 	if isDigits(id) {
 		if meta, err := p.anilistByID(ctx, id); err == nil {
-			if title := meta.DisplayTitle(); title != "" {
-				p.rememberTitle(id, title)
-				return title
+			if titles := meta.Titles(); len(titles) > 0 {
+				p.rememberTitles(id, titles...)
+				return titles[0]
 			}
 		}
 	}
 	return ""
+}
+
+// titlesFor returns the display title plus all known aliases so matching
+// isn't limited to AniList's english title (e.g. "Gintama: THE VERY FINAL"
+// vs the providers' "Gintama: The Final", which is AniList's romaji title).
+func (p *Provider) titlesFor(ctx context.Context, id string) []string {
+	title := p.titleFor(ctx, id)
+	if title == "" {
+		return nil
+	}
+	p.mu.RLock()
+	aliases := append([]string(nil), p.aliases[id]...)
+	p.mu.RUnlock()
+	if len(aliases) == 0 {
+		return []string{title}
+	}
+	seen := false
+	for _, a := range aliases {
+		if strings.EqualFold(a, title) {
+			seen = true
+			break
+		}
+	}
+	if !seen {
+		aliases = append([]string{title}, aliases...)
+	}
+	return aliases
 }
 
 // fallbackServersCache lazily initializes the cache so a zero-value Provider
@@ -124,6 +197,7 @@ type anilistMedia struct {
 		Romaji  string `json:"romaji"`
 		Native  string `json:"native"`
 	} `json:"title"`
+	Synonyms   []string `json:"synonyms"`
 	CoverImage struct {
 		Large string `json:"large"`
 	} `json:"coverImage"`
@@ -142,6 +216,16 @@ func (m anilistMedia) DisplayTitle() string {
 		}
 	}
 	return ""
+}
+
+// Titles returns every title AniList knows for the media, english/romaji
+// first (searchable by the fallback providers), then synonyms and native.
+func (m anilistMedia) Titles() []string {
+	raw := make([]string, 0, 3+len(m.Synonyms))
+	raw = append(raw, m.Title.English, m.Title.Romaji)
+	raw = append(raw, m.Synonyms...)
+	raw = append(raw, m.Title.Native)
+	return uniqueTitles(raw)
 }
 
 func (p *Provider) anilistQuery(ctx context.Context, query string, vars map[string]any, out any) error {
@@ -196,7 +280,7 @@ func (p *Provider) anilistSearch(ctx context.Context, query string, page, perPag
 	  Page(page: $page, perPage: $perPage) {
 	    pageInfo { hasNextPage }
 	    media(search: $search, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
-	      id title { english romaji native } coverImage { large } format status seasonYear episodes
+	      id title { english romaji native } synonyms coverImage { large } format status seasonYear episodes
 	      description(asHtml: false) genres
 	    }
 	  }
@@ -215,9 +299,12 @@ func (p *Provider) anilistSearch(ctx context.Context, query string, page, perPag
 	out := make([]provider.SearchResult, 0, len(data.Page.Media))
 	for _, m := range data.Page.Media {
 		id := strconv.Itoa(m.ID)
+		p.rememberTitles(id, m.Titles()...)
+		title := m.DisplayTitle()
 		out = append(out, provider.SearchResult{
 			ID:          id,
-			Title:       m.DisplayTitle(),
+			Title:       title,
+			Aliases:     provider.Aliases(title, m.Titles()...),
 			URL:         pBaseWatch + id,
 			Image:       m.CoverImage.Large,
 			Format:      m.Format,
@@ -243,7 +330,7 @@ func (p *Provider) anilistByID(ctx context.Context, id string) (anilistMedia, er
 	}
 	const q = `query ($id: Int) {
 	  Media(id: $id, type: ANIME) {
-	    id title { english romaji native } coverImage { large } format seasonYear episodes
+	    id title { english romaji native } synonyms coverImage { large } format seasonYear episodes
 	  }
 	}`
 	var data struct {
@@ -318,40 +405,65 @@ func (p *Provider) storeMatch(animeID string, m fallbackMatch) {
 	p.matchesCache().Put(animeID, m)
 }
 
-// gatherCandidates searches aniyan and aniwatch for title and returns results
-// whose titles are close enough to be the same show, best match first. Titles
-// that merely start with the query (e.g. "Doraemon (2005)" for "Doraemon") are
-// kept as low-priority fallbacks after all strict matches.
-func (p *Provider) gatherCandidates(ctx context.Context, title string) []fallbackCandidate {
+// maxAliasQueries bounds how many title variants are sent as search queries
+// per fallback provider before giving up on finding a strict match.
+const maxAliasQueries = 3
+
+// gatherCandidates searches aniyan and aniwatch for titles and returns results
+// whose titles are close enough to be the same show, best match first. Each
+// candidate is scored against every known title alias (AniList's english,
+// romaji, synonyms, native), and each provider is queried with successive
+// aliases until a strict match appears. Titles that merely start with the
+// query (e.g. "Doraemon (2005)" for "Doraemon") are kept as low-priority
+// fallbacks after all strict matches.
+func (p *Provider) gatherCandidates(ctx context.Context, titles []string) []fallbackCandidate {
+	titles = uniqueTitles(titles)
+	if len(titles) == 0 {
+		return nil
+	}
 	var cands []fallbackCandidate
-	add := func(source string, r provider.SearchResult) {
-		sc := titlematch.Score(title, r.Title)
-		if sc < 50 {
-			sc = titlematch.PrefixScore(title, r.Title)
-		}
-		if sc <= 0 && seasonMismatch(title, r.Title) {
-			// Below strict matches, like the prefix tier; only playback uses it.
-			sc = 40
-		}
+	idx := map[string]int{}
+	add := func(source string, r provider.SearchResult) int {
+		sc := candidateScore(titles, r.Title)
 		if sc <= 0 {
+			return 0
+		}
+		key := source + "|" + r.ID
+		if i, ok := idx[key]; ok {
+			if sc > cands[i].score {
+				cands[i].score = sc
+			}
+			return cands[i].score
+		}
+		idx[key] = len(cands)
+		cands = append(cands, fallbackCandidate{source: source, id: r.ID, title: r.Title, episodes: r.Episodes, score: sc})
+		return sc
+	}
+	search := func(source string, prov fallbackProvider) {
+		if prov == nil {
 			return
 		}
-		cands = append(cands, fallbackCandidate{source: source, id: r.ID, title: r.Title, episodes: r.Episodes, score: sc})
-	}
-	if an := p.aniyanProvider(); an != nil {
-		if pg, err := an.Search(ctx, title, nil); err == nil {
+		for i, title := range titles {
+			if i >= maxAliasQueries {
+				break
+			}
+			pg, err := prov.Search(ctx, title, nil)
+			if err != nil {
+				continue
+			}
+			strict := false
 			for _, r := range pg.Results {
-				add("aniyan", r)
+				if add(source, r) >= 50 {
+					strict = true
+				}
+			}
+			if strict {
+				return
 			}
 		}
 	}
-	if aw := p.aniwatchProvider(); aw != nil {
-		if pg, err := aw.Search(ctx, title, nil); err == nil {
-			for _, r := range pg.Results {
-				add("aniwatch", r)
-			}
-		}
-	}
+	search("aniyan", p.aniyanProvider())
+	search("aniwatch", p.aniwatchProvider())
 	// Strict matches (>=50) first; within the same tier prefer the longer
 	// series (Doraemon (2005) over Doraemon (US) / movies).
 	sort.SliceStable(cands, func(i, j int) bool {
@@ -361,6 +473,27 @@ func (p *Provider) gatherCandidates(ctx context.Context, title string) []fallbac
 		return cands[i].episodes > cands[j].episodes
 	})
 	return cands
+}
+
+// candidateScore is the best score across all title aliases. Strict matches
+// (>=50) win; prefix and season-mismatch tiers stay below 50 for
+// playback-only fallbacks.
+func candidateScore(titles []string, title string) int {
+	best := 0
+	for _, t := range titles {
+		sc := titlematch.Score(t, title)
+		if sc < 50 {
+			sc = titlematch.PrefixScore(t, title)
+		}
+		if sc <= 0 && seasonMismatch(t, title) {
+			// Below strict matches, like the prefix tier; only playback uses it.
+			sc = 40
+		}
+		if sc > best {
+			best = sc
+		}
+	}
+	return best
 }
 
 // seasonMismatch reports whether a and b are the same series whose trailing
@@ -407,22 +540,6 @@ func splitSeasonTail(norm string) (base []string, n int, ok bool) {
 	return toks[:len(toks)-2], n, true
 }
 
-// bestMatch returns the cached fallback title for animeID or finds and caches
-// the highest-scoring candidate.
-func (p *Provider) bestMatch(ctx context.Context, animeID, title string) (fallbackMatch, bool) {
-	if m, ok := p.cachedMatch(animeID); ok {
-		return m, true
-	}
-	cands := p.gatherCandidates(ctx, title)
-	if len(cands) == 0 {
-		return fallbackMatch{}, false
-	}
-	c := cands[0]
-	m := fallbackMatch{source: c.source, id: c.id, title: c.title, episodes: c.episodes, score: c.score}
-	p.storeMatch(animeID, m)
-	return m, true
-}
-
 func (p *Provider) episodesForMatch(ctx context.Context, m fallbackMatch) ([]provider.Episode, error) {
 	switch m.source {
 	case "aniyan":
@@ -465,16 +582,16 @@ func (p *Provider) serversForMatch(ctx context.Context, m fallbackMatch, n int) 
 // fallbackEpisodes returns the matched provider's episode list (with real
 // titles) for animeID, trying the best title match and then the next few
 // candidates. It returns ok=false when no provider matches.
-func (p *Provider) fallbackEpisodes(ctx context.Context, animeID, title string) ([]provider.Episode, bool) {
+func (p *Provider) fallbackEpisodes(ctx context.Context, animeID string, titles []string) ([]provider.Episode, bool) {
 	// Only strict title matches supply the episode list; prefix fallbacks
 	// (e.g. "Doraemon (2005)" for "Doraemon") are reserved for playback.
-	if m, ok := p.bestMatch(ctx, animeID, title); ok && m.score >= 50 {
+	if m, ok := p.cachedMatch(animeID); ok && m.score >= 50 {
 		if eps, err := p.episodesForMatch(ctx, m); err == nil && len(eps) > 0 {
 			return eps, true
 		}
 	}
 	tried := 0
-	for _, c := range p.gatherCandidates(ctx, title) {
+	for _, c := range p.gatherCandidates(ctx, titles) {
 		if c.score < 50 || tried >= 4 {
 			continue
 		}
@@ -490,21 +607,21 @@ func (p *Provider) fallbackEpisodes(ctx context.Context, animeID, title string) 
 	return nil, false
 }
 
-// fallbackServers matches the AniList title against aniyan and aniwatch and
+// fallbackServers matches the AniList titles against aniyan and aniwatch and
 // returns the servers of the best title match for the requested episode.
-func (p *Provider) fallbackServers(ctx context.Context, animeID, title, epNum string) ([]provider.Server, error) {
+func (p *Provider) fallbackServers(ctx context.Context, animeID string, titles []string, epNum string) ([]provider.Server, error) {
 	n, err := strconv.Atoi(epNum)
 	if err != nil || n <= 0 {
 		return nil, fmt.Errorf("invalid episode number %q", epNum)
 	}
-	if m, ok := p.bestMatch(ctx, animeID, title); ok {
+	if m, ok := p.cachedMatch(animeID); ok {
 		if servers, ferr := p.serversForMatch(ctx, m, n); ferr == nil && len(servers) > 0 {
 			return servers, nil
 		}
 	}
 	var lastErr error
 	tried := 0
-	for _, c := range p.gatherCandidates(ctx, title) {
+	for _, c := range p.gatherCandidates(ctx, titles) {
 		if c.episodes > 0 && n > c.episodes {
 			continue
 		}
@@ -527,6 +644,10 @@ func (p *Provider) fallbackServers(ctx context.Context, animeID, title, epNum st
 	}
 	if lastErr != nil {
 		return nil, lastErr
+	}
+	title := ""
+	if len(titles) > 0 {
+		title = titles[0]
 	}
 	return nil, fmt.Errorf("no matching title for %q", title)
 }

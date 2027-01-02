@@ -21,12 +21,16 @@ import (
 )
 
 type fakeFB struct {
-	search  []provider.SearchResult
-	eps     map[string][]provider.Episode
-	servers map[string][]provider.Server
+	search     []provider.SearchResult
+	searchFunc func(query string) []provider.SearchResult
+	eps        map[string][]provider.Episode
+	servers    map[string][]provider.Server
 }
 
-func (f fakeFB) Search(context.Context, string, url.Values) (provider.SearchPage, error) {
+func (f fakeFB) Search(_ context.Context, query string, _ url.Values) (provider.SearchPage, error) {
+	if f.searchFunc != nil {
+		return provider.SearchPage{Results: f.searchFunc(query), Page: 1}, nil
+	}
 	return provider.SearchPage{Results: f.search, Page: 1}, nil
 }
 
@@ -592,6 +596,135 @@ func TestStreamAttachesQueryForKnownHost(t *testing.T) {
 	src = p.Stream(context.Background(), "https://other.example/master.m3u8", nil)
 	if src.Query != nil {
 		t.Errorf("query should be nil for unknown host, got %v", src.Query)
+	}
+}
+
+func TestAliasFallbackMatchesAlternateTitle(t *testing.T) {
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "<html>Attention Required! | Cloudflare</html>", http.StatusForbidden)
+	}))
+	defer blocked.Close()
+
+	al := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("bad anilist request: %v", err)
+			http.Error(w, "bad", 400)
+			return
+		}
+		if !strings.Contains(req.Query, "Media(id") || !strings.Contains(req.Query, "synonyms") {
+			http.Error(w, "unexpected query: "+req.Query, 400)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"Media":{
+		  "id":114129,
+		  "title":{"english":"Gintama: THE VERY FINAL","romaji":"Gintama: The FINAL","native":"銀魂 THE FINAL"},
+		  "synonyms":["Gintama: The Final Movie"],
+		  "episodes":1,"format":"MOVIE"}}}`)
+	}))
+	defer al.Close()
+
+	old := anilistEndpoint
+	anilistEndpoint = al.URL
+	defer func() { anilistEndpoint = old }()
+
+	// aniyan only knows the romaji title; aniwatch finds nothing.
+	fb := fakeFB{
+		searchFunc: func(query string) []provider.SearchResult {
+			if query != "Gintama: The FINAL" {
+				return nil
+			}
+			return []provider.SearchResult{{ID: "gintama-the-final-7xojm", Title: "Gintama: The Final", Episodes: 1}}
+		},
+		eps: map[string][]provider.Episode{
+			"gintama-the-final-7xojm": {{Number: 1, ID: "90525", Title: "Full"}},
+		},
+		servers: map[string][]provider.Server{
+			"90525": {{Type: "sub", Name: "Vidstream-2", URL: "https://megaplay.buzz/stream/s-2/78997/sub"}},
+		},
+	}
+	p := &Provider{
+		C:  &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
+		aw: fakeFB{},
+		an: fb,
+	}
+
+	eps, err := p.Episodes(context.Background(), "114129", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eps) != 1 || eps[0].ID != "114129:1" || eps[0].Title != "Full" {
+		t.Fatalf("alias episodes = %+v", eps)
+	}
+
+	servers, err := p.Servers(context.Background(), "114129:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0].Name != "aniyan · Vidstream-2" || servers[0].URL != "https://megaplay.buzz/stream/s-2/78997/sub" {
+		t.Fatalf("alias servers = %+v", servers)
+	}
+}
+
+func TestOpenBreakerSkipsLegacyAndFallsBack(t *testing.T) {
+	var hits int32
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "Attention Required! | Cloudflare", http.StatusForbidden)
+	}))
+	defer blocked.Close()
+
+	fb := fakeFB{
+		search: []provider.SearchResult{{ID: "naruto-1", Title: "Naruto", Episodes: 3}},
+		eps: map[string][]provider.Episode{
+			"naruto-1": {{Number: 1, ID: "ep-1", Title: "Episode 1"}},
+		},
+		servers: map[string][]provider.Server{
+			"ep-1": {{Type: "sub", Name: "Vidstream-2", URL: "https://megaplay.buzz/stream/s-2/1/sub"}},
+		},
+	}
+	p := &Provider{
+		C:      &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
+		titles: map[string]string{"20": "Naruto"},
+		aw:     fakeFB{},
+		an:     fb,
+	}
+	p.deadUntil = time.Now().Add(time.Minute)
+
+	servers, err := p.Servers(context.Background(), "20:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0].Name != "aniyan · Vidstream-2" {
+		t.Fatalf("servers = %+v", servers)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("open breaker hit origin %d times", got)
+	}
+
+	// No fallback available: the open-breaker error is reported once, without
+	// a redundant legacy-fallback wrap.
+	p2 := &Provider{
+		C:      &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
+		titles: map[string]string{"20": "Naruto"},
+		aw:     fakeFB{},
+		an:     fakeFB{},
+	}
+	p2.deadUntil = time.Now().Add(time.Minute)
+	_, err = p2.Servers(context.Background(), "20:1", nil)
+	if err == nil {
+		t.Fatal("want error when no fallback matches")
+	}
+	if !errors.Is(err, errOriginDead) {
+		t.Errorf("error should wrap errOriginDead, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "legacy fallback") {
+		t.Errorf("error should not include legacy fallback while breaker is open: %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("open breaker hit origin %d times", got)
 	}
 }
 

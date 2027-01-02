@@ -79,8 +79,9 @@ func NewClient() *Client {
 type Provider struct {
 	C *Client
 
-	mu     sync.RWMutex
-	titles map[string]string
+	mu      sync.RWMutex
+	titles  map[string]string
+	aliases map[string][]string
 
 	// hostQuery holds per-host HLS query params mandated by a provider's
 	// play config (miruro "bee": skip token). Populated from play responses
@@ -104,6 +105,7 @@ func NewProvider() *Provider {
 	return &Provider{
 		C:             NewClient(),
 		titles:        map[string]string{},
+		aliases:       map[string][]string{},
 		hostQuery:     map[string]url.Values{},
 		matches:       cache.New[fallbackMatch](1000, fallbackTTL),
 		fallbackCache: cache.New[[]provider.Server](500, fallbackTTL),
@@ -153,14 +155,14 @@ func (p *Provider) Search(ctx context.Context, query string, opts url.Values) (p
 	res, err := p.catalogSearch(ctx, query, opts)
 	if err == nil {
 		for _, r := range res.Results {
-			p.rememberTitle(r.ID, r.Title)
+			p.rememberTitles(r.ID, append([]string{r.Title}, r.Aliases...)...)
 		}
 		return res, nil
 	}
 	fb, ferr := p.anilistSearch(ctx, query, page, perPage)
 	if ferr == nil {
 		for _, r := range fb.Results {
-			p.rememberTitle(r.ID, r.Title)
+			p.rememberTitles(r.ID, append([]string{r.Title}, r.Aliases...)...)
 		}
 		return fb, nil
 	}
@@ -231,6 +233,9 @@ func parseCatalogSearch(body []byte) (provider.SearchPage, error) {
 		if title == "" {
 			title = item.TitleRomaji
 		}
+		titleCandidates := rawTitles(item.Title)
+		titleCandidates = append(titleCandidates, item.TitleEnglish, item.TitleRomaji)
+		aliases := provider.Aliases(title, titleCandidates...)
 		image := rawCover(item.CoverImage)
 		if image == "" {
 			image = item.CoverURL
@@ -249,6 +254,7 @@ func parseCatalogSearch(body []byte) (provider.SearchPage, error) {
 		out = append(out, provider.SearchResult{
 			ID:          item.ID,
 			Title:       title,
+			Aliases:     aliases,
 			URL:         pBaseWatch + item.ID,
 			Image:       image,
 			Format:      item.Format,
@@ -271,12 +277,21 @@ func parseCatalogSearch(body []byte) (provider.SearchPage, error) {
 const pBaseWatch = "https://miruro.to/watch/"
 
 func rawTitle(raw json.RawMessage) string {
+	for _, t := range rawTitles(raw) {
+		if t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func rawTitles(raw json.RawMessage) []string {
 	if len(raw) == 0 {
-		return ""
+		return nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return []string{s}
 	}
 	var o struct {
 		English       string `json:"english"`
@@ -285,13 +300,9 @@ func rawTitle(raw json.RawMessage) string {
 		Native        string `json:"native"`
 	}
 	if json.Unmarshal(raw, &o) == nil {
-		for _, v := range []string{o.English, o.UserPreferred, o.Romaji, o.Native} {
-			if v != "" {
-				return v
-			}
-		}
+		return []string{o.English, o.UserPreferred, o.Romaji, o.Native}
 	}
-	return ""
+	return nil
 }
 
 func rawCover(raw json.RawMessage) string {
@@ -441,8 +452,8 @@ func (p *Provider) Episodes(ctx context.Context, animeID string, opts url.Values
 	// Miruro unreachable: for numeric AniList ids, use a matching provider's
 	// episode list (real titles) when one is found, else AniList's count.
 	if isDigits(id) {
-		if title := p.titleFor(ctx, id); title != "" {
-			if fbEps, ok := p.fallbackEpisodes(ctx, id, title); ok {
+		if titles := p.titlesFor(ctx, id); len(titles) > 0 {
+			if fbEps, ok := p.fallbackEpisodes(ctx, id, titles); ok {
 				out := make([]provider.Episode, 0, len(fbEps))
 				for _, e := range fbEps {
 					out = append(out, provider.Episode{
@@ -456,7 +467,7 @@ func (p *Provider) Episodes(ctx context.Context, animeID string, opts url.Values
 			}
 		}
 		if meta, merr := p.anilistByID(ctx, id); merr == nil && meta.Episodes > 0 {
-			p.rememberTitle(id, meta.DisplayTitle())
+			p.rememberTitles(id, meta.Titles()...)
 			out := make([]provider.Episode, 0, meta.Episodes)
 			for n := 1; n <= meta.Episodes; n++ {
 				out = append(out, provider.Episode{
@@ -595,11 +606,11 @@ func (p *Provider) Servers(ctx context.Context, episodeID string, _ url.Values) 
 	if cached, ok := p.cachedFallback(episodeID); ok {
 		return cached, nil
 	}
-	title := p.titleFor(ctx, id)
-	if title == "" {
+	titles := p.titlesFor(ctx, id)
+	if len(titles) == 0 {
 		return nil, err
 	}
-	servers, ferr := p.fallbackServers(ctx, id, title, n)
+	servers, ferr := p.fallbackServers(ctx, id, titles, n)
 	if ferr == nil && len(servers) > 0 {
 		p.storeFallback(episodeID, servers)
 		return servers, nil
@@ -607,7 +618,7 @@ func (p *Provider) Servers(ctx context.Context, episodeID string, _ url.Values) 
 	if ferr == nil {
 		ferr = errors.New("no matching servers")
 	}
-	return nil, fmt.Errorf("%v (cross-provider fallback for %q: %v)", err, title, ferr)
+	return nil, fmt.Errorf("%w (cross-provider fallback for %q: %v)", err, titles[0], ferr)
 }
 
 func (p *Provider) fetchPlay(ctx context.Context, animeID, n string) ([]byte, error) {
@@ -618,6 +629,9 @@ func (p *Provider) fetchPlay(ctx context.Context, animeID, n string) ([]byte, er
 				return decoded, nil
 			}
 		}
+	}
+	if errors.Is(err, errOriginDead) {
+		return nil, err
 	}
 	// Legacy endpoint from miruro.to.har.
 	legacy, lerr := p.get(ctx, "/api/sources", url.Values{"id": {animeID}, "n": {n}})
