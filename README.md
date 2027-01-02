@@ -114,7 +114,7 @@ passes it through. Under the hood:
 | `miruro` | 32-char miruro id, or numeric AniList id (auto-resolved) | `"{animeId}:{episodeNumber}"` | `/api/v1/anime?q=…&limit=15&is_adult=false` (XOR+gzip) |
 | `reanime` | anime slug (e.g. `black-clover-a3mdqg`) | `"{slug}:{episodeNumber}"` | `/search/__data.json?q=` (SvelteKit devalue) |
 | `anilist` | numeric AniList id (e.g. `20`) | episode number (`"1"`…) | GraphQL `Page.media(search:…)` |
- 
+
 ## Provider notes
 
 ### aniwatch
