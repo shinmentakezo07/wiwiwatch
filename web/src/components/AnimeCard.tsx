@@ -18,6 +18,7 @@ export function Poster({
   title: string
 }) {
   const [failed, setFailed] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   if (!src || failed) {
     return (
       <div
@@ -32,13 +33,24 @@ export function Poster({
     )
   }
   return (
-    <img
-      src={src}
-      alt={alt}
-      loading="lazy"
-      onError={() => setFailed(true)}
-      className={cx('h-full w-full object-cover', className)}
-    />
+    <span className="relative block h-full w-full">
+      {!loaded && <span className="skeleton absolute inset-0" aria-hidden />}
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        ref={(el) => {
+          if (el?.complete && el.naturalWidth > 0) setLoaded(true)
+        }}
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+        className={cx(
+          'h-full w-full object-cover transition-opacity duration-500',
+          loaded ? 'opacity-100' : 'opacity-0',
+          className,
+        )}
+      />
+    </span>
   )
 }
 
@@ -54,17 +66,22 @@ export function AnimeCard({ item }: { item: UnifiedResult }) {
       onClick={() => saveAnimeMeta(target.provider, target.result.id, item)}
       className="group block rounded-2xl outline-none"
     >
-      <div className="relative aspect-[2/3] overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/5 transition duration-300 group-hover:-translate-y-1 group-hover:shadow-xl group-hover:shadow-ink-950/60 group-hover:ring-white/20 group-focus-visible:ring-iris-400">
-        <Poster src={item.image} alt={item.title} title={item.title} />
-        <div className="absolute inset-0 bg-gradient-to-t from-ink-950/85 via-transparent to-ink-950/25 opacity-80 transition group-hover:opacity-95" />
+      <div className="relative aspect-[2/3] overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/10 transition duration-300 ease-settle group-hover:-translate-y-1.5 group-hover:shadow-2xl group-hover:shadow-black group-hover:ring-white/45 group-focus-visible:ring-white">
+        <Poster
+          src={item.image}
+          alt={item.title}
+          title={item.title}
+          className="grayscale-[0.35] transition duration-500 ease-settle group-hover:scale-[1.06] group-hover:grayscale-0"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-ink-950/90 via-transparent to-ink-950/25 opacity-80 transition duration-300 group-hover:opacity-95" />
 
         <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
           {item.format ? <Badge>{item.format}</Badge> : <span />}
           {item.episodes ? <Badge>{item.episodes} ep</Badge> : null}
         </div>
 
-        <div className="absolute inset-0 flex items-center justify-center opacity-0 transition duration-300 group-hover:opacity-100">
-          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-ink-950 shadow-2xl">
+        <div className="absolute inset-0 flex items-center justify-center">
+          <span className="flex h-12 w-12 scale-75 items-center justify-center rounded-full bg-white text-ink-950 opacity-0 shadow-2xl transition duration-300 ease-settle group-hover:scale-100 group-hover:opacity-100">
             <Play className="h-5 w-5 translate-x-0.5 fill-current" />
           </span>
         </div>
@@ -100,9 +117,9 @@ export function AnimeCard({ item }: { item: UnifiedResult }) {
 export function CardSkeleton() {
   return (
     <div className="w-[150px] shrink-0 sm:w-[170px] md:w-[185px]">
-      <div className="aspect-[2/3] animate-pulse rounded-2xl bg-white/5" />
-      <div className="mt-3 h-4 w-4/5 animate-pulse rounded-full bg-white/5" />
-      <div className="mt-2 h-3 w-2/5 animate-pulse rounded-full bg-white/5" />
+      <div className="skeleton aspect-[2/3] rounded-2xl" />
+      <div className="skeleton mt-3 h-4 w-4/5 rounded-full" />
+      <div className="skeleton mt-2 h-3 w-2/5 rounded-full" />
     </div>
   )
 }

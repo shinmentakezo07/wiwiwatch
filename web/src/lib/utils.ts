@@ -5,7 +5,8 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 }
 
 // Preferred provider order for tabs and default playback source.
-export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime']
+// anilist is metadata-only (catalog/search/posters), so it sorts last for playback.
+export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist']
 
 export function orderedProviders(names: Iterable<string>): string[] {
   return Array.from(new Set(names)).sort((a, b) => {
@@ -27,23 +28,28 @@ export interface ProviderMeta {
 const PROVIDER_META: Record<string, ProviderMeta> = {
   aniwatch: {
     label: 'Aniwatch',
-    dot: 'bg-coral-500',
-    chip: 'bg-coral-500/15 text-coral-300 ring-coral-500/25',
+    dot: 'bg-mist-300',
+    chip: 'bg-white/10 text-mist-200 ring-white/20',
   },
   aniyan: {
     label: 'Aniyan',
-    dot: 'bg-mint-400',
-    chip: 'bg-mint-400/15 text-mint-300 ring-mint-400/25',
+    dot: 'bg-white',
+    chip: 'bg-white/15 text-white ring-white/25',
   },
   miruro: {
     label: 'Miruro',
-    dot: 'bg-iris-400',
-    chip: 'bg-iris-400/15 text-iris-300 ring-iris-400/25',
+    dot: 'bg-mist-400',
+    chip: 'bg-white/[0.07] text-mist-300 ring-white/15',
   },
   reanime: {
     label: 'Reanime',
-    dot: 'bg-amber-400',
-    chip: 'bg-amber-400/15 text-amber-300 ring-amber-400/25',
+    dot: 'bg-mist-500',
+    chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
+  },
+  anilist: {
+    label: 'AniList',
+    dot: 'bg-mist-200',
+    chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },
 }
 
