@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { Compass, Home, Play, Search } from 'lucide-react'
+import { Compass, Flame, Home, Play, Search } from 'lucide-react'
 import { api } from '../lib/api'
 import type { ProviderInfo } from '../lib/types'
 import { cx } from '../lib/utils'
@@ -132,6 +132,20 @@ export function Layout() {
                 <>
                   <Home className="h-4 w-4" />
                   Home
+                  <span
+                    className={cx(
+                      'absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-gradient-to-r from-iris-400 to-coral-400 transition duration-300 ease-settle',
+                      isActive ? 'scale-x-100 opacity-100' : 'scale-x-0 opacity-0',
+                    )}
+                  />
+                </>
+              )}
+            </NavLink>
+            <NavLink to="/discover" className={navClass}>
+              {({ isActive }) => (
+                <>
+                  <Flame className="h-4 w-4" />
+                  Discover
                   <span
                     className={cx(
                       'absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-gradient-to-r from-iris-400 to-coral-400 transition duration-300 ease-settle',

@@ -17,7 +17,7 @@ export interface CatalogState {
 
 // useCatalogSection fetches one unified catalog section page by page,
 // deduping titles that show up again on later pages.
-export function useCatalogSection(section: string): CatalogState {
+export function useCatalogSection(section: string, providers?: string): CatalogState {
   const [items, setItems] = useState<UnifiedResult[]>([])
   const [page, setPage] = useState(0)
   const [hasMore, setHasMore] = useState(false)
@@ -41,7 +41,7 @@ export function useCatalogSection(section: string): CatalogState {
     setPage(0)
     setHasMore(false)
     api
-      .catalog(section, { page: 1, perPage: PER_PAGE }, ctrl.signal)
+      .catalog(section, { page: 1, perPage: PER_PAGE, providers }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
         const fresh = res.results.filter((r) => {
@@ -62,14 +62,14 @@ export function useCatalogSection(section: string): CatalogState {
         if (!ctrl.signal.aborted) setLoading(false)
       })
     return () => ctrl.abort()
-  }, [section, nonce])
+  }, [section, providers, nonce])
 
   const loadMore = useCallback(() => {
     if (loading || loadingMore || !hasMore) return
     const next = page + 1
     setLoadingMore(true)
     api
-      .catalog(section, { page: next, perPage: PER_PAGE })
+      .catalog(section, { page: next, perPage: PER_PAGE, providers })
       .then((res) => {
         const fresh = res.results.filter((r) => {
           const key = r.normalizedTitle || r.title
@@ -84,7 +84,7 @@ export function useCatalogSection(section: string): CatalogState {
       })
       .catch((e: Error) => setErrors((prev) => ({ ...prev, page: e.message })))
       .finally(() => setLoadingMore(false))
-  }, [loading, loadingMore, hasMore, page, section])
+  }, [loading, loadingMore, hasMore, page, section, providers])
 
   const reload = useCallback(() => setNonce((n) => n + 1), [])
 

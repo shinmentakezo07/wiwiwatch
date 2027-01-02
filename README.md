@@ -13,6 +13,7 @@ Currently wired providers:
 | `miruro`   | catalog v1 + legacy `__data.json` | catalog v1 `/play` + legacy `/api/sources` | HLS + iframe fallback | upstream API is Cloudflare-gated on some hosts (see below) |
 | `reanime`  | `/watch/{slug}/__data.json` | `/api/flix/{anilistId}/{ep}?mal=` | iframe embed | flixcloud.cc embeds (Cloudflare + WASM-encrypted HLS) |
 | `anilist`  | AniList GraphQL (`graphql.anilist.co`) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
+| `jikan`    | Jikan REST v4 (`api.jikan.moe`, MyAnimeList data) | metadata only | – (use a streaming provider) | metadata provider: search, catalog, episode lists; no servers/streams |
 
 ## Run
 
@@ -86,7 +87,10 @@ Normalized shapes (`internal/provider`):
 
 0. The home view shows a featured **Trending** hero, a **Continue watching**
    rail (local history + progress), and catalog rows for Trending / Popular /
-   Latest / New / Upcoming / Top, each with Load more pagination.
+   Latest / New / Upcoming / Top, each with Load more pagination. A source
+   picker (**All sources / AniList / MyAnimeList**) scopes the metadata behind
+   those rows and is remembered per viewer; the **Discover** page (`/discover`)
+   shows the same catalog rows with the same picker.
 1. Search by name with scope **all providers** (unified, deduped by title) or a
    single provider.
 2. Click a result → **detail view**: poster, title, format, year, status,
@@ -131,6 +135,7 @@ passes it through. Under the hood:
 | `miruro` | 32-char miruro id, or numeric AniList id (auto-resolved) | `"{animeId}:{episodeNumber}"` | `/api/v1/anime?q=…&limit=15&is_adult=false` (XOR+gzip) |
 | `reanime` | anime slug (e.g. `black-clover-a3mdqg`) | `"{slug}:{episodeNumber}"` | `/search/__data.json?q=` (SvelteKit devalue) |
 | `anilist` | numeric AniList id (e.g. `20`) | episode number (`"1"`…) | GraphQL `Page.media(search:…)` |
+| `jikan` | numeric MAL id (e.g. `1`) | episode number (`"1"`…) | REST `/anime?q=…&sfw=true` |
 
 ## Provider notes
 
@@ -286,6 +291,30 @@ stays with the streaming providers.
   HTTP 429 with an 800ms delay. Miruro's catalog/search fallback reuses the
   same client.
 
+### jikan
+
+Metadata-only provider over the Jikan REST v4 API — the unofficial
+MyAnimeList API (`https://api.jikan.moe/v4`, override with `JIKAN_BASE`).
+Like anilist it supplies search, catalog rows and episode lists, but no
+playable streams.
+
+- **Catalog:** REST paths mapped from the gateway sections: `trending` →
+  `/top/anime?filter=airing`, `popular` → `/top/anime?filter=bypopularity`,
+  `latest` → `/seasons/now`, `new` → `/anime?status=airing&order_by=start_date&sort=desc`,
+  `upcoming` → `/seasons/upcoming`, `top` → `/top/anime`. Unknown sections
+  fall back to `top`.
+- **Search:** `/anime?q=…&sfw=true` returning MAL-keyed IDs (e.g. `1` for
+  Cowboy Bebop), English title preferred with romanized fallback, poster,
+  format, status, year (falling back to `aired.prop.from.year`), episode
+  count and HTML-stripped synopsis.
+- **Episodes:** `GET /anime/{id}/episodes`; episode IDs are the 1-based
+  episode numbers.
+- **Servers / streams:** not supported. `servers` returns an error and
+  `stream` a `type:"error"` source pointing at a streaming provider.
+- **Client:** shared process-wide with a 2-call concurrency cap (Jikan asks
+  ~3 req/s), up to 2 retries on HTTP 429/403 with a 1s delay, and a response
+  cache (500 entries / 5 min) + singleflight.
+
 ## Environment
 
 | Variable | Default | Purpose |
@@ -299,6 +328,7 @@ stays with the streaming providers.
 | `REANIME_BASE` | `https://reanime.cz` | Reanime origin |
 | `REANIME_UA` | desktop Chrome UA | User-Agent override |
 | `ANILIST_BASE` | `https://graphql.anilist.co` | AniList GraphQL endpoint (also used by miruro's fallback) |
+| `JIKAN_BASE` | `https://api.jikan.moe/v4` | Jikan (MyAnimeList) REST endpoint |
 | `HLS_ALLOWED_HOSTS` | – (any host) | Comma-separated host suffixes `/api/hls` may proxy (e.g. `megaplay.buzz,coastgoldhoney.top`) |
 | `HLS_MAX_SEGMENT_BYTES` | `67108864` (64 MiB) | Cap on one HLS segment response; larger segments are refused |
 | `HLS_CLIENT_RPS` | `20` | Per-client-IP `/api/hls` requests/second |
@@ -315,6 +345,7 @@ internal/aniyan/            aniyan client + adapter
 internal/miruro/            miruro client (catalog v1 + legacy), adapter
 internal/reanime/           reanime client (devalue __data.json + flix), adapter
 internal/anilist/           AniList GraphQL client + metadata-only adapter (shared with miruro fallback)
+internal/jikan/            Jikan REST v4 client + metadata-only adapter (MyAnimeList data)
 internal/cache/               generic bounded TTL cache (search pages, episode lists, fallback servers)
 internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting

@@ -62,7 +62,7 @@ export function CatalogRow({
               type="button"
               aria-label="Scroll left"
               onClick={() => scrollBy(-1)}
-              className="hidden h-8 w-8 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white md:flex"
+              className="hidden h-10 w-10 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white md:flex"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
@@ -70,7 +70,7 @@ export function CatalogRow({
               type="button"
               aria-label="Scroll right"
               onClick={() => scrollBy(1)}
-              className="hidden h-8 w-8 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white md:flex"
+              className="hidden h-10 w-10 items-center justify-center rounded-full text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white md:flex"
             >
               <ChevronRight className="h-4 w-4" />
             </button>
@@ -135,11 +135,13 @@ export function AnimeRow({
   title,
   section,
   id,
+  providers,
 }: {
   title: string
   section: string
   id?: string
+  providers?: string
 }) {
-  const state = useCatalogSection(section)
+  const state = useCatalogSection(section, providers)
   return <CatalogRow title={title} state={state} id={id} />
 }

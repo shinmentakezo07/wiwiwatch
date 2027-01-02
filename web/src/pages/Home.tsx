@@ -3,15 +3,18 @@ import { Link } from 'react-router-dom'
 import { Flame, Play, Search, X } from 'lucide-react'
 import { AnimeRow, CatalogRow, RowHeading } from '../components/AnimeRow'
 import { Poster } from '../components/AnimeCard'
+import { SourcePicker } from '../components/SourcePicker'
 import { buttonVariants, Skeleton } from '../components/ui'
 import { useCatalogSection, type CatalogState } from '../lib/useCatalog'
 import {
   historyToEpisode,
   historyToItem,
   loadHistory,
+  loadSource,
   removeHistory,
   saveAnimeMeta,
   userReady,
+  type CatalogSource,
   type HistoryEntry,
 } from '../lib/storage'
 import type { UnifiedResult } from '../lib/types'
@@ -299,7 +302,7 @@ function ContinueRow() {
               <Link
                 to={`/watch/${encodeURIComponent(entry.provider)}/${encodeURIComponent(entry.animeId)}/${encodeURIComponent(entry.episodeId)}`}
                 state={{ item: historyToItem(entry), episode: historyToEpisode(entry) }}
-                className="group block overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/10 transition hover:ring-white/40"
+                className="group block overflow-hidden rounded-2xl bg-ink-800 ring-1 ring-white/10 transition duration-300 ease-settle hover:ring-white/40"
               >
                 <div className="relative aspect-video">
                   <Poster
@@ -315,7 +318,7 @@ function ContinueRow() {
                     </p>
                     <p className="mt-0.5 text-xs text-mist-300">Episode {entry.episodeNumber}</p>
                   </div>
-                  <span className="absolute left-3 top-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/90 text-ink-950 opacity-0 transition group-hover:opacity-100">
+                  <span className="absolute left-3 top-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/90 text-ink-950 opacity-0 transition duration-200 ease-settle group-hover:opacity-100">
                     <Play className="h-4 w-4 translate-x-0.5 fill-current" />
                   </span>
                   <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
@@ -330,7 +333,7 @@ function ContinueRow() {
                 type="button"
                 aria-label={`Remove ${entry.title} from continue watching`}
                 onClick={() => remove(entry)}
-                className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-ink-950/80 text-mist-200 ring-1 ring-white/10 transition hover:bg-white hover:text-ink-950"
+                className="absolute right-2 top-2 flex h-9 w-9 items-center justify-center rounded-full bg-ink-950/80 text-mist-200 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white hover:text-ink-950"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -343,19 +346,24 @@ function ContinueRow() {
 }
 
 export function Home() {
-  const trending = useCatalogSection('trending')
+  const [source, setSource] = useState<CatalogSource>(loadSource())
+  const providers = source || undefined
+  const trending = useCatalogSection('trending', providers)
 
   return (
     <>
       <Hero state={trending} />
       <div className="mx-auto w-full max-w-[1440px] space-y-12 px-4 pb-16 pt-8 md:px-8">
         <ContinueRow />
+        <div className="flex justify-end">
+          <SourcePicker value={source} onChange={setSource} />
+        </div>
         <CatalogRow title="Trending now" state={trending} id="trending" />
-        <AnimeRow title="Most popular" section="popular" />
-        <AnimeRow title="Latest episodes" section="latest" />
-        <AnimeRow title="New releases" section="new" />
-        <AnimeRow title="Upcoming" section="upcoming" />
-        <AnimeRow title="Top rated" section="top" />
+        <AnimeRow title="Most popular" section="popular" providers={providers} />
+        <AnimeRow title="Latest episodes" section="latest" providers={providers} />
+        <AnimeRow title="New releases" section="new" providers={providers} />
+        <AnimeRow title="Upcoming" section="upcoming" providers={providers} />
+        <AnimeRow title="Top rated" section="top" providers={providers} />
       </div>
     </>
   )

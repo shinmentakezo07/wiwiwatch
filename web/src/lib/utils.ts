@@ -6,7 +6,7 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 
 // Preferred provider order for tabs and default playback source.
 // anilist is metadata-only (catalog/search/posters), so it sorts last for playback.
-export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist']
+export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anilist', 'jikan']
 
 export function orderedProviders(names: Iterable<string>): string[] {
   return Array.from(new Set(names)).sort((a, b) => {
@@ -48,6 +48,11 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   },
   anilist: {
     label: 'AniList',
+    dot: 'bg-mist-200',
+    chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
+  },
+  jikan: {
+    label: 'MyAnimeList',
     dot: 'bg-mist-200',
     chip: 'bg-white/[0.05] text-mist-400 ring-white/10',
   },

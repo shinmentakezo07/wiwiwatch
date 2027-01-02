@@ -101,7 +101,7 @@ export function AnimeCard({ item }: { item: UnifiedResult }) {
       </div>
 
       <div className="mt-2.5 px-0.5">
-        <h3 className="line-clamp-2 font-display text-[15px] font-semibold leading-snug text-mist-100 transition group-hover:text-white">
+        <h3 className="line-clamp-2 font-display text-[15px] font-semibold leading-snug text-mist-100 transition duration-200 ease-settle group-hover:text-white">
           {item.title}
         </h3>
         <p className="mt-1 flex items-center gap-2 text-xs text-mist-400">

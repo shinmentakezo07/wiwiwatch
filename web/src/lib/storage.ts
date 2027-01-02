@@ -21,14 +21,17 @@ export interface HistoryEntry {
 
 type ProgressStore = Record<string, Record<string, [number, number]>>
 
+export type CatalogSource = '' | 'anilist' | 'jikan'
+
 interface UserState {
   history: HistoryEntry[]
   progress: ProgressStore
   autoplay: boolean
   recents: string[]
+  source: CatalogSource
 }
 
-const state: UserState = { history: [], progress: {}, autoplay: true, recents: [] }
+const state: UserState = { history: [], progress: {}, autoplay: true, recents: [], source: '' }
 
 let hydrated = false
 const ready: Promise<void> = fetch('/api/user')
@@ -39,6 +42,7 @@ const ready: Promise<void> = fetch('/api/user')
     if (u.progress && typeof u.progress === 'object') state.progress = u.progress
     if (typeof u.autoplay === 'boolean') state.autoplay = u.autoplay
     if (Array.isArray(u.recents)) state.recents = u.recents
+    if (u.source === 'anilist' || u.source === 'jikan') state.source = u.source
   })
   .catch(() => {
     // Server unreachable — reads return local defaults until it comes back.
@@ -57,7 +61,7 @@ export function isUserReady(): boolean {
   return hydrated
 }
 
-const dirty = { history: false, progress: false, autoplay: false, recents: false }
+const dirty = { history: false, progress: false, autoplay: false, recents: false, source: false }
 let flushTimer: ReturnType<typeof setTimeout> | undefined
 
 function scheduleFlush() {
@@ -68,7 +72,7 @@ function scheduleFlush() {
 function flush() {
   flushTimer = undefined
   const body: Record<string, unknown> = {}
-  const keys = ['history', 'progress', 'autoplay', 'recents'] as const
+  const keys = ['history', 'progress', 'autoplay', 'recents', 'source'] as const
   for (const k of keys) {
     if (dirty[k]) {
       dirty[k] = false
@@ -148,6 +152,16 @@ export function saveAutoplayNext(on: boolean): void {
 
 export function loadRecents(): string[] {
   return [...state.recents]
+}
+
+export function loadSource(): CatalogSource {
+  return state.source
+}
+
+export function saveSource(source: CatalogSource): void {
+  state.source = source
+  dirty.source = true
+  scheduleFlush()
 }
 
 export function rememberSearch(q: string): string[] {

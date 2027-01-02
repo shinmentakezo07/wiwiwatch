@@ -4,17 +4,17 @@ Stream Gateway — a Go (stdlib-only) anime streaming gateway with an embedded R
 
 ## Project Overview
 
-- **Purpose**: expose one normalized JSON API over 5 anime providers and proxy their HLS playback. Frontend picks a provider by name and gets identical response shapes (`internal/provider`).
-- **Providers**: `aniwatch`, `aniyan`, `miruro`, `reanime` (streaming), `anilist` (metadata-only: search/catalog/episodes; `Servers`/`Stream` return "use a streaming provider").
+- **Purpose**: expose one normalized JSON API over 6 anime providers and proxy their HLS playback. Frontend picks a provider by name and gets identical response shapes (`internal/provider`).
+- **Providers**: `aniwatch`, `aniyan`, `miruro`, `reanime` (streaming), `anilist` (metadata-only: search/catalog/episodes; `Servers`/`Stream` return "use a streaming provider"), `jikan` (metadata-only: MyAnimeList data via Jikan REST v4; search/catalog/episodes; `Servers`/`Stream` error like anilist).
 - **Frontend**: React 19 + Vite 8 + Tailwind v4 SPA ("kaze"), built into `internal/api/web/dist` and embedded into the Go binary; served at `/`.
-- **Docs**: `README.md` is the canonical human doc (API, UI flow, per-provider notes, env table, layout, limitations) and documents all 5 providers. Keep it in sync when changing providers, env vars, or routes. `SKILL.md` and `SKILL (1).md` are unrelated generic motion-design skill docs, not repo conventions.
+- **Docs**: `README.md` is the canonical human doc (API, UI flow, per-provider notes, env table, layout, limitations) and documents all 6 providers. Keep it in sync when changing providers, env vars, or routes. `SKILL.md` and `SKILL (1).md` are unrelated generic motion-design skill docs, not repo conventions.
 
 ## Architecture & Data Flow
 
 ```
 cmd/server/main.go        → api.New() → http.ServeMux → handlers (internal/api)
                               │
-                              ├── providers map: aniwatch, aniyan, miruro, reanime, anilist
+                              ├── providers map: aniwatch, aniyan, miruro, reanime, anilist, jikan
                               │      each implements provider.Provider (internal/provider)
                               ├── shared: cache (TTL + singleflight), httpx (rate-limited client),
                               │           hls (playlist rewriter), titlematch (scoring)
@@ -30,7 +30,8 @@ flowchart LR
   CV --> P3[miruro + fallback.go]
   CV --> P4[reanime]
   CV --> P5[anilist]
-  P1 & P2 & P3 & P4 & P5 --> H[internal/httpx]
+  CV --> P6[jikan]
+  P1 & P2 & P3 & P4 & P5 & P6 --> H[internal/httpx]
   API -->|GET /api/hls| HLS[internal/hls rewriter]
 ```
 
@@ -42,6 +43,7 @@ flowchart LR
   - miruro: catalog v1 → legacy/SvelteKit `__data.json`; search/catalog → AniList GraphQL; episodes/servers → title-matched aniyan then aniwatch (`titlematch.Score >= 50`); circuit breaker 3 consecutive 403s → skip origin 5 min.
   - aniwatch/aniyan/reanime `Stream`: embed resolvers per host; unknown host → `type:"embed"` with `Embed`/`Error`.
   - anilist: metadata-only; sections `top`/`popular`/`latest`/`new`/`upcoming` mapped to GraphQL sorts (unknown, incl. `trending` → `top`); `Servers` errors and `Stream` returns `type:"error"`; shared client retries 429 ×2 (800ms), 2-slot semaphore, query cache 500/5 min; `Episodes` populates `Episode.Image` from `streamingEpisodes.thumbnail`, and the API layer (`handleEpisodes` + `?title=`) merges those thumbnails into every streaming provider's episode list (title-matched, cached per title 10 min, silent on failure).
+  - jikan: metadata-only over Jikan REST v4; sections mapped to REST paths (`trending`→`top/anime?filter=airing`, `popular`→`bypopularity`, `latest`→`seasons/now`, `new`→airing by start_date desc, `upcoming`→`seasons/upcoming`, `top`→`top/anime`, unknown→`top`); shared client: 2-slot semaphore, 429/403 retry ×2 (1s), response cache 500/5 min + singleflight; `Servers`/`Stream` error like anilist.
 - **HLS param relay**: miruro `play` config `hls.query` is remembered per host (`rememberQuery`) → `Source.Query` → `/api/hls?q=` → merged into every upstream fetch and carried through `hls.Rewrite`.
 
 ## Key Directories
@@ -50,15 +52,15 @@ flowchart LR
 cmd/server/           process entry point (PORT, timeouts, graceful shutdown)
 internal/api/         routes, provider registry (New), unified fan-out, HLS proxy, embedded SPA, caches
 internal/provider/    Provider interface + normalized models (Episode, Server, Track, Source, Info, SearchResult), PageOpts, Paginate, UpstreamError
-internal/{aniwatch,aniyan,miruro,reanime,anilist}/
+internal/{aniwatch,aniyan,miruro,reanime,anilist,jikan}/
                       one package per provider: client/parsing + provider methods (+ *_test.go)
 internal/cache/       generic bounded TTL Cache[T] + singleflight Group
 internal/httpx/       pooled transport + per-host token-bucket Limiter (UPSTREAM_RPS)
 internal/hls/         m3u8 playlist rewriter + proxy URL builder
 internal/titlematch/  Norm / Score / PrefixScore / Rank
 web/                  Vite + React + TS SPA; builds into internal/api/web/dist
-web/src/pages/        Home, Search, AnimeDetail, Watch, NotFound
-web/src/components/   Layout, Player (hls.js/iframe/mp4), AnimeCard, AnimeRow, ui primitives
+web/src/pages/        Home, Search, Discover, AnimeDetail, Watch, NotFound
+web/src/components/   Layout, Player (hls.js/iframe/mp4), AnimeCard, AnimeRow, SourcePicker, ui primitives
 web/src/lib/          api.ts, useCatalog.ts, storage.ts, types.ts, utils.ts
 ```
 
@@ -105,7 +107,7 @@ npm exec -- tsc --noEmit            # typecheck only (no dedicated script)
 - **Logging**: stdlib `log` only; normal request paths are silent. No request-logging middleware.
 
 ### Frontend (React 19 + TS strict + Tailwind v4)
-- **Routing**: lazy pages in `web/src/App.tsx` under `<Layout/>` (`/`, `/search`, `/anime/:provider/:id`, `/watch/:provider/:animeId/:episodeId`).
+- **Routing**: lazy pages in `web/src/App.tsx` under `<Layout/>` (`/`, `/search`, `/discover`, `/anime/:provider/:id`, `/watch/:provider/:animeId/:episodeId`).
 - **Data**: no global store/query library. Local state only; `useCatalogSection` (`web/src/lib/useCatalog.ts`) for catalog rails. All fetches go through the single `api` object in `web/src/lib/api.ts` (throws `Error(data.error || status)`; `decodeEntities` on text; pass `AbortSignal`; guard with `signal.aborted`). Tag state by key (e.g. `episodesFor`, `serversFor`) to ignore stale responses.
 - **State handoff**: router `state` (`{item, episode, episodes}`) with sessionStorage fallback snapshots. localStorage keys are versioned: `kaze.history.v1`, `kaze.progress.v1.{provider}:{episodeId}`, `kaze.autoplayNext.v1`, `kaze.recentSearches.v1`; session keys `kaze.anime.v1.*`, `kaze.watch.v1.*` (`web/src/lib/storage.ts`).
 - **Styling**: Tailwind v4 CSS-first (`@import "tailwindcss"` in `web/src/index.css`, theme via `@theme` tokens: ink/mist/iris/coral/mint, display/sans fonts, `--ease-settle`, `fade-up`, `hero-in`, `kenburns`). Use `cx()` and existing primitives in `web/src/components/ui.tsx`; `lucide-react` icons; dark-only; respect `prefers-reduced-motion`.
@@ -131,6 +133,7 @@ npm exec -- tsc --noEmit            # typecheck only (no dedicated script)
 | `internal/miruro/miruro.go` + `fallback.go` | Catalog v1 + legacy, XOR/gzip decode, circuit breaker, AniList/cross-provider fallback. |
 | `internal/reanime/reanime.go` | SvelteKit devalue `__data.json` parser, `/api/flix/...` servers, flixcloud embeds. |
 | `internal/anilist/client.go` + `provider.go` | Shared GraphQL client (cache/singleflight/429) and metadata-only provider. |
+| `internal/jikan/client.go` + `provider.go` | Shared Jikan REST v4 client (semaphore/cache/429-retry) and metadata-only provider. |
 | `internal/cache/cache.go` | `Cache[T]` bounded TTL + `Group[T]` singleflight. |
 | `internal/httpx/httpx.go` | `Limiter` (`UPSTREAM_RPS`, burst = rate), pooled `NewTransport` (HTTP/2, 64 idle / 16 per host, 90s idle, 25s response-header timeout), `Client(timeout)` wrapping the limiter. |
 | `internal/hls/hls.go` | Playlist `Rewrite`, `ProxyURL`, `ParseQueryParams`. |
@@ -139,7 +142,7 @@ npm exec -- tsc --noEmit            # typecheck only (no dedicated script)
 | `web/src/index.css` | Tailwind v4 import + `@theme` tokens/animations. |
 | `web/src/lib/api.ts` | Single backend client + `hlsProxyUrl`. |
 | `web/src/pages/Watch.tsx`, `components/Player.tsx` | Playback orchestration, server fallback (≤4), progress/history persistence. |
-| `README.md` | Main docs (API, UI flow, provider quirks, IDs, env table, layout, limitations) — all 5 providers documented. |
+| `README.md` | Main docs (API, UI flow, provider quirks, IDs, env table, layout, limitations) — all 6 providers documented. |
 
 ## Runtime/Tooling Preferences
 
@@ -149,7 +152,7 @@ npm exec -- tsc --noEmit            # typecheck only (no dedicated script)
 - **Env vars** (read via `os.Getenv`, defaults in code):
   - Core: `PORT` (8080)
   - HLS: `HLS_ALLOWED_HOSTS`, `HLS_MAX_SEGMENT_BYTES` (67108864), `HLS_CLIENT_RPS` (20), `HLS_TRUST_PROXY`
-  - Upstream: `UPSTREAM_RPS` (8), `MIRURO_BASE` (`https://miruro.to`), `MIRURO_COOKIE`, `MIRURO_UA`, `ANIYAN_BASE` (`https://aniyan.to`), `ANIYAN_UA`, `REANIME_BASE` (`https://reanime.cz`), `REANIME_UA`, `ANILIST_BASE` (`https://graphql.anilist.co`)
+  - Upstream: `UPSTREAM_RPS` (8), `MIRURO_BASE` (`https://miruro.to`), `MIRURO_COOKIE`, `MIRURO_UA`, `ANIYAN_BASE` (`https://aniyan.to`), `ANIYAN_UA`, `REANIME_BASE` (`https://reanime.cz`), `REANIME_UA`, `ANILIST_BASE` (`https://graphql.anilist.co`), `JIKAN_BASE` (`https://api.jikan.moe/v4`)
 - **Tooling gotchas**:
   - `web/tsconfig.tsbuildinfo` is tracked despite `noEmit`; avoid churn unless needed.
   - `.env` and `.env.*` are gitignored (so `.env.example` would be too unless force-added/negated); no `.env` loader exists.
