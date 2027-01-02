@@ -41,7 +41,7 @@ flowchart LR
   - aniwatch: WP search API → `suggestionSearch`; meta enrichment concurrent (semaphore 6).
   - miruro: catalog v1 → legacy/SvelteKit `__data.json`; search/catalog → AniList GraphQL; episodes/servers → title-matched aniyan then aniwatch (`titlematch.Score >= 50`); circuit breaker 3 consecutive 403s → skip origin 5 min.
   - aniwatch/aniyan/reanime `Stream`: embed resolvers per host; unknown host → `type:"embed"` with `Embed`/`Error`.
-  - anilist: metadata-only; sections `top`/`popular`/`latest`/`new`/`upcoming` mapped to GraphQL sorts (unknown, incl. `trending` → `top`); `Servers` errors and `Stream` returns `type:"error"`; shared client retries 429 ×2 (800ms), 2-slot semaphore, query cache 500/5 min.
+  - anilist: metadata-only; sections `top`/`popular`/`latest`/`new`/`upcoming` mapped to GraphQL sorts (unknown, incl. `trending` → `top`); `Servers` errors and `Stream` returns `type:"error"`; shared client retries 429 ×2 (800ms), 2-slot semaphore, query cache 500/5 min; `Episodes` populates `Episode.Image` from `streamingEpisodes.thumbnail`, and the API layer (`handleEpisodes` + `?title=`) merges those thumbnails into every streaming provider's episode list (title-matched, cached per title 10 min, silent on failure).
 - **HLS param relay**: miruro `play` config `hls.query` is remembered per host (`rememberQuery`) → `Source.Query` → `/api/hls?q=` → merged into every upstream fetch and carried through `hls.Rewrite`.
 
 ## Key Directories
