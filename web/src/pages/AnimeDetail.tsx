@@ -254,7 +254,20 @@ export function AnimeDetail() {
         .search({ q: item.title }, ctrl.signal)
         .then((res) => {
           if (ctrl.signal.aborted) return
-          const match = res.results.find((r) => r.normalizedTitle === key)
+          // Exact title group first; fall back to prefix/contains so a title
+          // the backend grouped under a different key still finds its streamers.
+          const hasStream = (r: UnifiedResult) =>
+            Object.keys(r.providers).some((n) => !isDataProvider(n))
+          const norm = (r: UnifiedResult) => r.normalizedTitle || ''
+          const exact = (r: UnifiedResult) => norm(r) === key
+          const fuzzy = (r: UnifiedResult) => {
+            const t = norm(r)
+            return t.startsWith(key) || key.startsWith(t)
+          }
+          const match =
+            res.results.find((r) => exact(r) && hasStream(r)) ??
+            res.results.find(exact) ??
+            res.results.find((r) => hasStream(r) && fuzzy(r))
           if (match) setSources((prev) => prev ?? match)
         })
         .catch(() => {
