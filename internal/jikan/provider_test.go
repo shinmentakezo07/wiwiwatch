@@ -114,6 +114,29 @@ func TestSearchEncodesQuery(t *testing.T) {
 	}
 }
 
+func TestSearchNumericQueryResolvesByID(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		_, _ = w.Write([]byte(`{"data":{"mal_id":1,"title":"Cowboy Bebop","title_english":"Cowboy Bebop",
+			"images":{"jpg":{"large_image_url":"https://img/1.jpg"}},
+			"type":"TV","status":"Finished Airing","episodes":26,"year":1998,
+			"synopsis":"","genres":[]}}`))
+	}))
+	defer srv.Close()
+
+	page, err := newTestProvider(srv).Search(context.Background(), "1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/anime/1" {
+		t.Errorf("path = %s, want /anime/1", path)
+	}
+	if len(page.Results) != 1 || page.Results[0].ID != "1" || page.Results[0].Title != "Cowboy Bebop" {
+		t.Errorf("page = %+v", page)
+	}
+}
+
 func TestEpisodes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/anime/1/episodes" {
