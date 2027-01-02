@@ -19,7 +19,7 @@ const sizes: Record<Size, string> = {
   sm: 'h-8 px-3.5 text-xs',
   md: 'h-10 px-5 text-sm',
   lg: 'h-12 px-7 text-base',
-  icon: 'h-9 w-9',
+  icon: 'h-11 w-11',
 }
 
 export function buttonVariants(

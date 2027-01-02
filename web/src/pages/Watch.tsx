@@ -328,7 +328,7 @@ export function Watch() {
         <Link
           to={detailLink}
           state={{ item }}
-          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm text-mist-300 transition hover:bg-white/10 hover:text-white"
+          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm text-mist-300 transition duration-200 ease-settle hover:bg-white/10 hover:text-white"
         >
           <ArrowLeft className="h-4 w-4" />
           Details
@@ -427,7 +427,7 @@ export function Watch() {
                 aria-checked={autoplayNext}
                 onClick={toggleAutoplay}
                 className={cx(
-                  'inline-flex h-8 items-center gap-2 rounded-full px-3.5 text-xs font-medium ring-1 transition',
+                  'inline-flex h-8 items-center gap-2 rounded-full px-3.5 text-xs font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
                   autoplayNext
                     ? 'bg-white/20 text-white ring-white/40'
                     : 'bg-white/[0.06] text-mist-300 ring-white/10 hover:bg-white/10',
@@ -435,13 +435,13 @@ export function Watch() {
               >
                 <span
                   className={cx(
-                    'relative h-3.5 w-6 rounded-full transition',
+                    'relative h-3.5 w-6 rounded-full transition duration-200 ease-settle',
                     autoplayNext ? 'bg-white' : 'bg-ink-600',
                   )}
                 >
                   <span
                     className={cx(
-                      'absolute top-0.5 h-2.5 w-2.5 rounded-full transition-all',
+                      'absolute top-0.5 h-2.5 w-2.5 rounded-full transition-all duration-200 ease-settle',
                       autoplayNext ? 'left-3 bg-ink-950' : 'left-0.5 bg-white',
                     )}
                   />
@@ -536,7 +536,7 @@ export function Watch() {
                 <button
                   type="button"
                   onClick={() => setWin({ ep: episodeId, start: Math.max(0, winStart - WINDOW) })}
-                  className="mb-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition hover:bg-white/10 hover:text-white"
+                  className="mb-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition duration-200 ease-settle active:scale-[0.99] active:duration-100 hover:bg-white/10 hover:text-white"
                 >
                   Show earlier episodes (1–{winStart})
                 </button>
@@ -573,7 +573,7 @@ export function Watch() {
                 <button
                   type="button"
                   onClick={() => setWin({ ep: episodeId, start: winStart + WINDOW })}
-                  className="mt-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition hover:bg-white/10 hover:text-white"
+                  className="mt-1 w-full rounded-xl bg-white/[0.04] px-3 py-2 text-center text-xs font-medium text-mist-300 ring-1 ring-white/5 transition duration-200 ease-settle active:scale-[0.99] active:duration-100 hover:bg-white/10 hover:text-white"
                 >
                   Show later episodes ({winStart + WINDOW + 1}–{totalEpisodes})
                 </button>

@@ -164,7 +164,7 @@ export function SearchPage() {
           type="button"
           onClick={() => setProvider('all')}
           className={cx(
-            'shrink-0 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition',
+            'shrink-0 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
             provider === 'all'
               ? 'bg-white text-ink-950 ring-white'
               : 'text-mist-300 ring-white/10 hover:bg-white/[0.06] hover:text-white',
@@ -178,7 +178,7 @@ export function SearchPage() {
             type="button"
             onClick={() => setProvider(p.name)}
             className={cx(
-              'inline-flex shrink-0 items-center gap-2 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition',
+              'inline-flex shrink-0 items-center gap-2 rounded-full px-4 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
               provider === p.name
                 ? 'bg-white text-ink-950 ring-white'
                 : 'text-mist-300 ring-white/10 hover:bg-white/[0.06] hover:text-white',

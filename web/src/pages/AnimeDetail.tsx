@@ -117,7 +117,7 @@ function EpisodeTile({
         {pct !== undefined ? (
           <Check className="h-4 w-4 shrink-0 text-mint-400" />
         ) : (
-          <Play className="h-3 w-3 shrink-0 fill-current text-mist-500 transition group-hover:text-white" />
+          <Play className="h-3 w-3 shrink-0 fill-current text-mist-500 transition duration-200 ease-settle group-hover:text-white" />
         )}
       </span>
     </button>
@@ -194,7 +194,7 @@ function EpisodeRow({
       {pct !== undefined ? (
         <Check className="relative h-4 w-4 shrink-0 text-mint-400" />
       ) : (
-        <Play className="relative h-3.5 w-3.5 shrink-0 text-mist-500 transition group-hover:text-white" />
+        <Play className="relative h-3.5 w-3.5 shrink-0 text-mist-500 transition duration-200 ease-settle group-hover:text-white" />
       )}
     </button>
   )
@@ -476,7 +476,7 @@ export function AnimeDetail() {
                 {chipItems.map(({ icon: Icon, label, pulse }) => (
                   <span
                     key={label}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.07] px-3 py-1 text-xs font-medium text-mist-200 ring-1 ring-white/10 transition hover:bg-white/10"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.07] px-3 py-1 text-xs font-medium text-mist-200 ring-1 ring-white/10 transition duration-200 ease-settle hover:bg-white/10"
                   >
                     {pulse ? (
                       <span className="relative flex h-2 w-2 shrink-0">
@@ -518,7 +518,7 @@ export function AnimeDetail() {
                     <button
                       type="button"
                       onClick={() => setDescExpanded((v) => !v)}
-                      className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-mist-100 transition hover:text-white"
+                      className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-mist-100 transition duration-200 ease-settle hover:text-white"
                     >
                       {descExpanded ? 'Show less' : 'Show more'}
                       <ChevronDown
@@ -639,7 +639,7 @@ export function AnimeDetail() {
                     placeholder="Find episode"
                     aria-label="Filter episodes"
                     className={cx(
-                      'h-9 w-40 rounded-full bg-white/[0.06] pl-8 text-xs text-mist-100 outline-none ring-1 ring-white/10 transition placeholder:text-mist-500 focus:ring-iris-400/60 sm:w-48',
+                      'h-9 w-40 rounded-full bg-white/[0.06] pl-8 text-xs text-mist-100 outline-none ring-1 ring-white/10 transition duration-200 ease-settle placeholder:text-mist-500 focus:ring-iris-400/60 sm:w-48',
                       filter ? 'pr-7' : 'pr-3',
                     )}
                   />
@@ -648,7 +648,7 @@ export function AnimeDetail() {
                       type="button"
                       onClick={() => setFilter('')}
                       aria-label="Clear filter"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-mist-500 transition hover:text-white"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-mist-500 transition duration-200 ease-settle hover:text-white"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -657,7 +657,7 @@ export function AnimeDetail() {
                 <button
                   type="button"
                   onClick={() => setDesc((d) => !d)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/[0.06] px-3.5 text-xs font-medium text-mist-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/[0.06] px-3.5 text-xs font-medium text-mist-300 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white"
                 >
                   <ArrowUpDown className="h-3.5 w-3.5" />
                   {desc ? 'Newest first' : 'Oldest first'}
@@ -699,11 +699,11 @@ export function AnimeDetail() {
                   aria-pressed={view === 'grid'}
                   aria-label="Grid view"
                   className={cx(
-                    'flex h-7 w-7 items-center justify-center rounded-full transition duration-200 ease-settle',
+                    'flex h-9 w-9 items-center justify-center rounded-full transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
                     view === 'grid' ? 'bg-white text-ink-950' : 'text-mist-400 hover:text-white',
                   )}
                 >
-                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <LayoutGrid className="h-4 w-4" />
                 </button>
                 <button
                   type="button"
@@ -711,11 +711,11 @@ export function AnimeDetail() {
                   aria-pressed={view === 'list'}
                   aria-label="List view"
                   className={cx(
-                    'flex h-7 w-7 items-center justify-center rounded-full transition duration-200 ease-settle',
+                    'flex h-9 w-9 items-center justify-center rounded-full transition duration-200 ease-settle active:scale-[0.97] active:duration-100',
                     view === 'list' ? 'bg-white text-ink-950' : 'text-mist-400 hover:text-white',
                   )}
                 >
-                  <List className="h-3.5 w-3.5" />
+                  <List className="h-4 w-4" />
                 </button>
               </div>
             </div>
@@ -782,11 +782,11 @@ export function AnimeDetail() {
                           onChange={(e) => setJumpValue(e.target.value)}
                           placeholder="Ep #"
                           aria-label="Jump to episode"
-                          className="h-8 w-16 rounded-full bg-white/[0.06] px-3 text-xs text-mist-100 outline-none ring-1 ring-white/10 transition placeholder:text-mist-500 focus:ring-iris-400/60"
+                          className="h-8 w-16 rounded-full bg-white/[0.06] px-3 text-xs text-mist-100 outline-none ring-1 ring-white/10 transition duration-200 ease-settle placeholder:text-mist-500 focus:ring-iris-400/60"
                         />
                         <button
                           type="submit"
-                          className="h-8 rounded-full bg-white/[0.06] px-3 text-xs font-medium text-mist-200 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white"
+                          className="h-8 rounded-full bg-white/[0.06] px-3 text-xs font-medium text-mist-200 ring-1 ring-white/10 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white"
                         >
                           Go
                         </button>
@@ -799,7 +799,7 @@ export function AnimeDetail() {
                         type="button"
                         disabled={safePage <= 1}
                         onClick={() => changePage(safePage - 1)}
-                        className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium text-mist-200 transition hover:bg-white/10 hover:text-white disabled:opacity-35"
+                        className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium text-mist-200 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white disabled:opacity-35"
                       >
                         <ChevronLeft className="h-3.5 w-3.5" />
                         Previous
@@ -811,7 +811,7 @@ export function AnimeDetail() {
                         type="button"
                         disabled={safePage >= pageCount}
                         onClick={() => changePage(safePage + 1)}
-                        className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium text-mist-200 transition hover:bg-white/10 hover:text-white disabled:opacity-35"
+                        className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium text-mist-200 transition duration-200 ease-settle active:scale-[0.97] active:duration-100 hover:bg-white/10 hover:text-white disabled:opacity-35"
                       >
                         Next
                         <ChevronRight className="h-3.5 w-3.5" />
