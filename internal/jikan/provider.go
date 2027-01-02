@@ -38,9 +38,15 @@ type paginationT struct {
 }
 
 type animeT struct {
-	ID       int     `json:"mal_id"`
-	Title    string  `json:"title"`
-	TitleEng string  `json:"title_english"`
+	ID            int      `json:"mal_id"`
+	Title         string   `json:"title"`
+	TitleEng      string   `json:"title_english"`
+	TitleJapanese string   `json:"title_japanese"`
+	TitleSynonyms []string `json:"title_synonyms"`
+	Titles        []struct {
+		Type  string `json:"type"`
+		Title string `json:"title"`
+	} `json:"titles"`
 	Type     string  `json:"type"`
 	Status   string  `json:"status"`
 	Episodes int     `json:"episodes"`
@@ -142,9 +148,16 @@ func toResult(a animeT) provider.SearchResult {
 	for _, g := range a.Genres {
 		genres = append(genres, g.Name)
 	}
+	candidates := make([]string, 0, 3+len(a.TitleSynonyms)+len(a.Titles))
+	candidates = append(candidates, a.Title, a.TitleEng, a.TitleJapanese)
+	candidates = append(candidates, a.TitleSynonyms...)
+	for _, t := range a.Titles {
+		candidates = append(candidates, t.Title)
+	}
 	return provider.SearchResult{
 		ID:          strconv.Itoa(a.ID),
 		Title:       title,
+		Aliases:     provider.Aliases(title, candidates...),
 		Image:       a.Images.JPG.Large,
 		Format:      a.Type,
 		Status:      formatStatus(a.Status),

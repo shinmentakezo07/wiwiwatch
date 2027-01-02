@@ -19,12 +19,15 @@ func catalogBody() string {
 		 "type":"TV","status":"Finished Airing","episodes":26,"year":1998,
 		 "synopsis":"Space bounty hunters.<br />Bounty heads.","genres":[{"name":"Action"},{"name":"Sci-Fi"}]},
 		{"mal_id":16498,"title":"Shingeki no Kyojin","title_english":"Attack on Titan",
+		 "title_japanese":"進撃の巨人","title_synonyms":["AoT"],
+		 "titles":[{"type":"Default","title":"Shingeki no Kyojin"},{"type":"English","title":"Attack on Titan"},{"type":"Synonym","title":"SnK"}],
 		 "images":{"jpg":{"large_image_url":"https://img/2.jpg"}},
 		 "type":"TV","status":"Currently Airing","episodes":25,"aired":{"prop":{"from":{"year":2013}}},
 		 "synopsis":"","genres":[]}]}`
 }
 
 func TestCatalogTop(t *testing.T) {
+
 	var path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.String()
@@ -63,6 +66,15 @@ func TestCatalogTop(t *testing.T) {
 	}
 	if r1.Description != "" || len(r1.Genres) != 0 {
 		t.Errorf("results[1] extras = %q %v", r1.Description, r1.Genres)
+	}
+	wantAliases := []string{"Shingeki no Kyojin", "進撃の巨人", "AoT", "SnK"}
+	if len(r1.Aliases) != len(wantAliases) {
+		t.Fatalf("results[1].Aliases = %+v, want %v", r1.Aliases, wantAliases)
+	}
+	for i, w := range wantAliases {
+		if r1.Aliases[i] != w {
+			t.Errorf("aliases[%d] = %q, want %q (all: %v)", i, r1.Aliases[i], w, r1.Aliases)
+		}
 	}
 }
 

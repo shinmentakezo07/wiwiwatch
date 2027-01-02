@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
@@ -31,7 +31,15 @@ import {
   userReady,
 } from '../lib/storage'
 import type { Episode, UnifiedResult } from '../lib/types'
-import { cx, formatStatus, isDataProvider, orderedProviders, plainText, providerMeta } from '../lib/utils'
+import {
+  STREAMING_PROVIDERS,
+  cx,
+  formatStatus,
+  isDataProvider,
+  orderedProviders,
+  plainText,
+  providerMeta,
+} from '../lib/utils'
 
 type EpisodeView = 'grid' | 'list'
 type StatusFilter = 'all' | 'unwatched' | 'watched'
@@ -205,29 +213,37 @@ export function AnimeDetail() {
   const location = useLocation()
   const navigate = useNavigate()
   const stateItem = (location.state as { item?: UnifiedResult } | null)?.item
+  const routeKey = `${provider}:${id}`
+  const dataOnly = isDataProvider(provider)
   // Direct URL visits (pasted links) carry no router state or saved meta. For
   // data providers the id is numeric and their search resolves it by ID.
-  const [hydrated, setHydrated] = useState<UnifiedResult | null>(null)
+  const [hydrated, setHydrated] = useState<{ key: string; item: UnifiedResult } | null>(null)
+  const hydratedItem = hydrated?.key === routeKey ? hydrated.item : null
   const item = useMemo<UnifiedResult | null>(
-    () => stateItem ?? loadAnimeMeta(provider, id) ?? hydrated,
-    [stateItem, provider, id, hydrated],
+    () => stateItem ?? loadAnimeMeta(provider, id) ?? hydratedItem,
+    [stateItem, provider, id, hydratedItem],
   )
 
   useEffect(() => {
-    if (item || !isDataProvider(provider)) return
+    if (item || !dataOnly) return
     const ctrl = new AbortController()
     api
       .search({ q: id, providers: provider }, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return
         const hit = res.results.find((r) => r.providers[provider])
-        if (hit) setHydrated({ ...hit, providers: { [provider]: hit.providers[provider] } })
+        if (hit) {
+          setHydrated({
+            key: routeKey,
+            item: { ...hit, providers: { [provider]: hit.providers[provider] } },
+          })
+        }
       })
       .catch(() => {
         // No metadata — the page still renders with the raw id as title.
       })
     return () => ctrl.abort()
-  }, [item, provider, id])
+  }, [item, dataOnly, provider, id, routeKey])
 
   useEffect(() => {
     if (stateItem) saveAnimeMeta(provider, id, stateItem)
@@ -244,12 +260,33 @@ export function AnimeDetail() {
   const genres = item?.genres || result?.genres || []
 
   // anilist/jikan are metadata-only: never offer them as watch sources.
-  // Sources found by the all-sources lookup below are merged into the watch
-  // tabs so every streaming provider that carries the title is selectable.
-  const [sources, setSources] = useState<UnifiedResult | null>(null)
+  // Streaming sources are looked up across the streaming providers and merged
+  // into the watch tabs so every provider that carries the title is selectable
+  // — including on a data-provider page opened from a single-source card.
+  const itemTitle = item?.title ?? ''
+  const [matchResult, setMatchResult] = useState<{
+    title: string
+    match: UnifiedResult | null
+  } | null>(null)
+  useEffect(() => {
+    if (!itemTitle) return
+    const ctrl = new AbortController()
+    api
+      .match(itemTitle, { providers: STREAMING_PROVIDERS }, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setMatchResult({ title: itemTitle, match: res.match })
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setMatchResult({ title: itemTitle, match: null })
+      })
+    return () => ctrl.abort()
+  }, [itemTitle])
+  const matchForTitle = matchResult?.title === itemTitle ? matchResult : null
+  const matchPending = Boolean(itemTitle) && !matchForTitle
+  const sourceMatch = matchForTitle?.match ?? null
   const providerMap = useMemo(
-    () => ({ ...(sources?.providers ?? {}), ...(item?.providers ?? {}) }),
-    [item, sources],
+    () => ({ ...(sourceMatch?.providers ?? {}), ...(item?.providers ?? {}) }),
+    [item, sourceMatch],
   )
   const tabs = useMemo(
     () =>
@@ -258,33 +295,16 @@ export function AnimeDetail() {
       ),
     [providerMap, provider],
   )
+  const sourcesLoading = dataOnly && Boolean(item) && matchPending
 
-  // Look up the title across all sources (once) and merge every provider
-  // that carries it into the watch tabs, so the user can choose any source —
-  // including when the page was opened from a single-source card.
-  const searchedRef = useRef('')
+  // Data provider: no playback here — jump to the first streaming source once
+  // the lookup finds one.
   useEffect(() => {
-    if (!item) return
-    const key = item.normalizedTitle ?? item.title.toLowerCase()
-    const ctrl = new AbortController()
-    if (searchedRef.current !== key) {
-      searchedRef.current = key
-      api
-        .match(item.title, ctrl.signal)
-        .then((res) => {
-          if (ctrl.signal.aborted) return
-          if (res.match) setSources((prev) => prev ?? res.match)
-        })
-        .catch(() => {
-          // Match failed — tabs fall back to the saved providers.
-        })
-    }
-    if (!isDataProvider(provider)) return () => ctrl.abort()
-    // Data provider: no playback here — jump to the first streaming source.
+    if (!item || !dataOnly) return
     const first = orderedProviders(Object.keys(providerMap)).find(
       (n) => !isDataProvider(n) && providerMap[n],
     )
-    if (!first) return () => ctrl.abort()
+    if (!first) return
     const target = providerMap[first]
     const merged: UnifiedResult = { ...item, providers: providerMap }
     saveAnimeMeta(first, target.id, merged)
@@ -292,8 +312,7 @@ export function AnimeDetail() {
       state: { item: merged },
       replace: true,
     })
-    return () => ctrl.abort()
-  }, [item, provider, providerMap, navigate])
+  }, [item, dataOnly, providerMap, navigate])
 
   const [episodes, setEpisodes] = useState<Episode[]>([])
   const [loading, setLoading] = useState(true)
@@ -423,7 +442,26 @@ export function AnimeDetail() {
       providers: { [provider]: { id, title, image, format, status, year, description, genres } },
     }
 
+  const firstStreaming = () =>
+    orderedProviders(Object.keys(providerMap)).find(
+      (n) => !isDataProvider(n) && providerMap[n],
+    )
+
   const playEpisode = (ep: Episode) => {
+    if (dataOnly) {
+      // Metadata providers can't play — open the first streaming source's
+      // detail page instead of bouncing through Watch.
+      const first = firstStreaming()
+      if (!first) return
+      const target = providerMap[first]
+      const merged: UnifiedResult = { ...currentItem(), providers: providerMap }
+      saveAnimeMeta(first, target.id, merged)
+      navigate(`/anime/${encodeURIComponent(first)}/${encodeURIComponent(target.id)}`, {
+        state: { item: merged },
+        replace: true,
+      })
+      return
+    }
     const snapshot = currentItem()
     saveAnimeMeta(provider, id, snapshot)
     navigate(
@@ -461,7 +499,12 @@ export function AnimeDetail() {
       ? { icon: Radio, label: formatStatus(status), pulse: /releas|ongoing/i.test(status) }
       : null,
     totalEpisodes ? { icon: Layers, label: `${totalEpisodes} episodes` } : null,
-    { icon: Globe2, label: `${tabs.length} ${tabs.length === 1 ? 'source' : 'sources'}` },
+    {
+      icon: Globe2,
+      label: sourcesLoading
+        ? 'Finding sources…'
+        : `${tabs.length} ${tabs.length === 1 ? 'source' : 'sources'}`,
+    },
   ].filter((c): c is Chip => c !== null)
 
   const nextUp = continueEpisode ?? (!loading ? startEpisode : undefined)
@@ -481,7 +524,7 @@ export function AnimeDetail() {
               <Poster src={image} alt="" title={title} />
             </div>
             <p className="min-w-0 flex-1 truncate font-display text-sm font-semibold text-white">{title}</p>
-            {nextUp && (
+            {nextUp && !dataOnly && (
               <Button size="sm" onClick={() => playEpisode(nextUp)}>
                 <Play className="h-3.5 w-3.5 translate-x-0.5 fill-current" />
                 Ep {nextUp.number}
@@ -601,61 +644,71 @@ export function AnimeDetail() {
               )}
 
               <div className="mt-6 flex flex-wrap items-center gap-3">
-                {continueEpisode ? (
-                  <Button
-                    size="md"
-                    className="shadow-xl shadow-white/10"
-                    onClick={() => playEpisode(continueEpisode)}
-                  >
-                    <Play className="h-4 w-4 translate-x-0.5 fill-current" />
-                    Continue episode {continueEpisode.number}
-                  </Button>
-                ) : (
-                  startEpisode && !loading && (
+                {!dataOnly &&
+                  (continueEpisode ? (
                     <Button
                       size="md"
                       className="shadow-xl shadow-white/10"
-                      onClick={() => playEpisode(startEpisode)}
+                      onClick={() => playEpisode(continueEpisode)}
                     >
                       <Play className="h-4 w-4 translate-x-0.5 fill-current" />
-                      Start episode {startEpisode.number}
+                      Continue episode {continueEpisode.number}
                     </Button>
-                  )
-                )}
+                  ) : (
+                    startEpisode &&
+                    !loading && (
+                      <Button
+                        size="md"
+                        className="shadow-xl shadow-white/10"
+                        onClick={() => playEpisode(startEpisode)}
+                      >
+                        <Play className="h-4 w-4 translate-x-0.5 fill-current" />
+                        Start episode {startEpisode.number}
+                      </Button>
+                    )
+                  ))}
 
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wide text-mist-500">
                     Watch on
                   </span>
-                  <div
-                    className="flex flex-wrap items-center gap-1 rounded-full bg-white/[0.03] p-1 ring-1 ring-white/5"
-                    role="tablist"
-                    aria-label="Sources"
-                  >
-                    {tabs.map((name) => {
-                      const meta = providerMeta(name)
-                      const active = name === provider
-                      return (
-                        <button
-                          key={name}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          disabled={!providerMap[name] && !active}
-                          onClick={() => switchProvider(name)}
-                          className={cx(
-                            'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-95 disabled:opacity-40',
-                            active
-                              ? 'bg-white text-ink-950 ring-white shadow-sm shadow-white/20'
-                              : 'text-mist-300 ring-transparent hover:bg-white/[0.06] hover:text-white',
-                          )}
-                        >
-                          <span className={cx('h-1.5 w-1.5 rounded-full', meta.dot)} />
-                          {meta.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  {tabs.length > 0 ? (
+                    <div
+                      className="flex flex-wrap items-center gap-1 rounded-full bg-white/[0.03] p-1 ring-1 ring-white/5"
+                      role="tablist"
+                      aria-label="Sources"
+                    >
+                      {tabs.map((name) => {
+                        const meta = providerMeta(name)
+                        const active = name === provider
+                        return (
+                          <button
+                            key={name}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            disabled={!providerMap[name] && !active}
+                            onClick={() => switchProvider(name)}
+                            className={cx(
+                              'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium ring-1 transition duration-200 ease-settle active:scale-95 disabled:opacity-40',
+                              active
+                                ? 'bg-white text-ink-950 ring-white shadow-sm shadow-white/20'
+                                : 'text-mist-300 ring-transparent hover:bg-white/[0.06] hover:text-white',
+                            )}
+                          >
+                            <span className={cx('h-1.5 w-1.5 rounded-full', meta.dot)} />
+                            {meta.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <span className="text-sm text-mist-400">
+                      {sourcesLoading
+                        ? 'Looking up streaming sources…'
+                        : 'No streaming source available for this title.'}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

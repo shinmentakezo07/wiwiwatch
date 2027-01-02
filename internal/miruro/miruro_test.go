@@ -407,7 +407,7 @@ func TestFallbackCache(t *testing.T) {
 
 func TestParseCatalogSearch(t *testing.T) {
 	body := []byte(`{"data":[
-	  {"id":"abc123","title":{"english":"Naruto","romaji":"NARUTO"},"cover_image":{"large":"https://img.example/n.jpg"},"format":"TV","status":"FINISHED","season_year":2002,"episode_counts":{"sub":220,"dub":220}},
+	  {"id":"abc123","title":{"english":"Naruto","romaji":"NARUTO","native":"ナルト"},"cover_image":{"large":"https://img.example/n.jpg"},"format":"TV","status":"FINISHED","season_year":2002,"episode_counts":{"sub":220,"dub":220}},
 	  {"id":"def456","title":"Bleach","cover_url":"https://img.example/b.jpg","format":"TV","year":2004,"episode_count":366},
 	  {"id":"","title":"No ID"}],
 	  "has_more":true,"next_cursor":"CUR1"}`)
@@ -425,6 +425,9 @@ func TestParseCatalogSearch(t *testing.T) {
 	r := res[0]
 	if r.ID != "abc123" || r.Title != "Naruto" || r.Image != "https://img.example/n.jpg" || r.Format != "TV" || r.Status != "FINISHED" || r.Year != 2002 || r.Episodes != 220 {
 		t.Errorf("res[0] = %+v", r)
+	}
+	if len(r.Aliases) != 1 || r.Aliases[0] != "ナルト" {
+		t.Errorf("res[0].Aliases = %+v, want [ナルト]", r.Aliases)
 	}
 	r = res[1]
 	if r.ID != "def456" || r.Title != "Bleach" || r.Image != "https://img.example/b.jpg" || r.Year != 2004 || r.Episodes != 366 {

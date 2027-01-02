@@ -79,6 +79,7 @@ func TestCatalogUnknownSectionIsTop(t *testing.T) {
 
 func TestCatalogSections(t *testing.T) {
 	cases := map[string][]string{
+		"trending": {"TRENDING_DESC"},
 		"popular":  {"POPULARITY_DESC"},
 		"new":      {"START_DATE_DESC", "RELEASING"},
 		"upcoming": {"POPULARITY_DESC", "NOT_YET_RELEASED"},
@@ -151,6 +152,42 @@ func TestSearch(t *testing.T) {
 	}
 	if len(page.Results) != 2 || page.Results[0].ID != "1" {
 		t.Errorf("page = %+v", page)
+	}
+}
+
+func TestSearchAliases(t *testing.T) {
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sent = string(b)
+		_, _ = io.WriteString(w, `{"data":{"Page":{"pageInfo":{"total":1,"perPage":12,"currentPage":1,"hasNextPage":false},"media":[
+			{"id":16498,"title":{"romaji":"Shingeki no Kyojin","english":"Attack on Titan","native":"進撃の巨人","userPreferred":"Shingeki no Kyojin"},
+			 "synonyms":["AoT","SnK"],"coverImage":{"extraLarge":"https://img/aot.jpg"},"format":"TV","status":"FINISHED","seasonYear":2013,"episodes":25,"description":"Titans.","genres":["Action"]}]}}}`)
+	}))
+	defer srv.Close()
+
+	page, err := newTestProvider(srv).Search(context.Background(), "attack on titan", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sent, "synonyms") || !strings.Contains(sent, "native") || !strings.Contains(sent, "userPreferred") {
+		t.Errorf("query missing alias fields: %s", sent)
+	}
+	if len(page.Results) != 1 {
+		t.Fatalf("results = %+v", page.Results)
+	}
+	r := page.Results[0]
+	if r.Title != "Attack on Titan" {
+		t.Errorf("title = %q", r.Title)
+	}
+	want := []string{"Shingeki no Kyojin", "AoT", "SnK", "進撃の巨人"}
+	if len(r.Aliases) != len(want) {
+		t.Fatalf("aliases = %+v, want %v", r.Aliases, want)
+	}
+	for i, w := range want {
+		if r.Aliases[i] != w {
+			t.Errorf("aliases[%d] = %q, want %q (all: %v)", i, r.Aliases[i], w, r.Aliases)
+		}
 	}
 }
 

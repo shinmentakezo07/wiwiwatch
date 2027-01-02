@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"aniwatchproxy/internal/cache"
 	"aniwatchproxy/internal/provider"
@@ -20,6 +22,7 @@ type fakeProvider struct {
 	caps     []string
 	page     provider.SearchPage
 	err      error
+	searchFn func(query string) (provider.SearchPage, error)
 	calls    int32
 	eps      []provider.Episode
 	epsCalls int32
@@ -34,8 +37,11 @@ func (f *fakeProvider) Info() provider.Info {
 	return provider.Info{Name: f.name, Capabilities: caps}
 }
 
-func (f *fakeProvider) Search(context.Context, string, url.Values) (provider.SearchPage, error) {
+func (f *fakeProvider) Search(_ context.Context, query string, _ url.Values) (provider.SearchPage, error) {
 	atomic.AddInt32(&f.calls, 1)
+	if f.searchFn != nil {
+		return f.searchFn(query)
+	}
 	return f.page, f.err
 }
 
@@ -286,6 +292,232 @@ func TestUnifiedSearchGroupsCanonicalTitleVariants(t *testing.T) {
 	}
 	if narutoGroups != 1 {
 		t.Errorf("naruto groups = %d, want 1: %+v", narutoGroups, results)
+	}
+}
+
+func TestUnifiedSearchAliasGroupingAndMetadata(t *testing.T) {
+	stream := &fakeProvider{name: "aniyan", page: provider.SearchPage{
+		Results: []provider.SearchResult{{
+			ID: "gintama-final", Title: "Gintama: The Final",
+			Image: "https://img/stream.jpg", Description: "stream desc",
+			Format: "Movie", Year: 2021,
+		}},
+	}}
+	meta := &fakeProvider{name: "anilist", caps: []string{"search", "metadata"}, page: provider.SearchPage{
+		Results: []provider.SearchResult{{
+			ID: "114129", Title: "Gintama: THE VERY FINAL",
+			Aliases: []string{"Gintama: The Final"},
+			Image:   "https://img/meta.jpg", Description: "meta desc",
+			Format: "MOVIE", Year: 2021, Episodes: 1,
+		}},
+	}}
+	s := &server{providers: map[string]provider.Provider{"aniyan": stream, "anilist": meta}}
+	pages := map[string]provider.SearchPage{"aniyan": stream.page, "anilist": meta.page}
+
+	// Search: alias-linked listings merge; metadata fields win even when the
+	// streaming provider comes first in the fan-out order.
+	results := s.buildUnified("gintama the final", []string{"aniyan", "anilist"}, pages)
+	if len(results) != 1 {
+		t.Fatalf("want 1 merged group, got %d: %+v", len(results), results)
+	}
+	g := results[0]
+	if len(g.Providers) != 2 || g.Providers["anilist"].ID != "114129" || g.Providers["aniyan"].ID != "gintama-final" {
+		t.Errorf("providers = %+v", g.Providers)
+	}
+	if g.Image != "https://img/meta.jpg" || g.Description != "meta desc" || g.Format != "MOVIE" || g.Episodes != 1 {
+		t.Errorf("metadata not preferred from metadata provider: %+v", g)
+	}
+
+	// Catalog (no query): the metadata provider's title is preferred.
+	catalog := s.buildUnified("", []string{"aniyan", "anilist"}, pages)
+	if len(catalog) != 1 {
+		t.Fatalf("want 1 catalog group, got %d: %+v", len(catalog), catalog)
+	}
+	if catalog[0].Title != "Gintama: THE VERY FINAL" || catalog[0].NormalizedTitle != "gintama the very final" {
+		t.Errorf("catalog group title = %q / %q", catalog[0].Title, catalog[0].NormalizedTitle)
+	}
+	if len(catalog[0].Providers) != 2 {
+		t.Errorf("catalog providers = %+v", catalog[0].Providers)
+	}
+}
+
+func TestUnifiedSearchFuzzyPluralGrouping(t *testing.T) {
+	pages := map[string]provider.SearchPage{
+		"aniyan":  {Results: []provider.SearchResult{{ID: "titan", Title: "Tokyo Revengers: War of the Three Titan Arc"}}},
+		"reanime": {Results: []provider.SearchResult{{ID: "titans", Title: "Tokyo Revengers: War of the Three Titans Arc"}}},
+	}
+	results := buildUnified("tokyo revengers war of the three titans arc", []string{"aniyan", "reanime"}, pages)
+	if len(results) != 1 {
+		t.Fatalf("plural variants should merge, got %d groups: %+v", len(results), results)
+	}
+	if len(results[0].Providers) != 2 || results[0].Providers["aniyan"].ID != "titan" || results[0].Providers["reanime"].ID != "titans" {
+		t.Errorf("merged providers = %+v", results[0].Providers)
+	}
+}
+
+func TestUnifiedSearchRanksAliases(t *testing.T) {
+	pages := map[string]provider.SearchPage{
+		"anilist": {Results: []provider.SearchResult{{
+			ID: "16498", Title: "Attack on Titan", Aliases: []string{"Shingeki no Kyojin"},
+		}}},
+		"reanime": {Results: []provider.SearchResult{{
+			ID: "chimi", Title: "Shingeki no Kyojin: Chimi Kyara Gekijou - Rivai-han",
+		}}},
+	}
+	results := buildUnified("shingeki no kyojin", []string{"anilist", "reanime"}, pages)
+	if len(results) != 2 {
+		t.Fatalf("want 2 groups, got %d: %+v", len(results), results)
+	}
+	if results[0].Title != "Attack on Titan" || results[0].Providers["anilist"].ID != "16498" {
+		t.Errorf("alias match should rank first: %+v", results[0])
+	}
+}
+
+func TestUnifiedCatalogMergesAliasAndFuzzyVariants(t *testing.T) {
+	meta := &fakeProvider{name: "anilist", caps: []string{"search", "metadata"}}
+	s := &server{providers: map[string]provider.Provider{"anilist": meta, "aniyan": &fakeProvider{name: "aniyan"}, "reanime": &fakeProvider{name: "reanime"}}}
+	pages := map[string]provider.SearchPage{
+		"anilist": {Results: []provider.SearchResult{{
+			ID: "114129", Title: "Gintama: THE VERY FINAL", Aliases: []string{"Gintama: The Final"},
+			Image: "https://img/meta.jpg", Description: "meta desc",
+		}}},
+		"aniyan": {Results: []provider.SearchResult{
+			{ID: "gintama-final", Title: "Gintama: The Final"},
+			{ID: "titan", Title: "Tokyo Revengers: War of the Three Titan Arc"},
+		}},
+		"reanime": {Results: []provider.SearchResult{
+			{ID: "titans", Title: "Tokyo Revengers: War of the Three Titans Arc"},
+		}},
+	}
+	results := s.buildUnified("", []string{"anilist", "aniyan", "reanime"}, pages)
+	if len(results) != 2 {
+		t.Fatalf("want 2 merged catalog groups, got %d: %+v", len(results), results)
+	}
+	byTitle := map[string]*unifiedResult{}
+	for _, r := range results {
+		byTitle[r.Title] = r
+	}
+	gintama := byTitle["Gintama: THE VERY FINAL"]
+	if gintama == nil || len(gintama.Providers) != 2 || gintama.Providers["aniyan"].ID != "gintama-final" {
+		t.Errorf("gintama group = %+v", gintama)
+	} else if gintama.Image != "https://img/meta.jpg" || gintama.Description != "meta desc" {
+		t.Errorf("gintama metadata = %+v", gintama)
+	}
+	tokyo := byTitle["Tokyo Revengers: War of the Three Titan Arc"]
+	if tokyo == nil || len(tokyo.Providers) != 2 || tokyo.Providers["reanime"].ID != "titans" {
+		t.Errorf("tokyo group = %+v", tokyo)
+	}
+}
+
+func TestUnifiedSearchExpandsAlternateTitleAndClearsError(t *testing.T) {
+	meta := &fakeProvider{name: "anilist", caps: []string{"search", "metadata"}, page: provider.SearchPage{
+		Results: []provider.SearchResult{{
+			ID: "16498", Title: "Attack on Titan", Aliases: []string{"Shingeki no Kyojin"},
+		}},
+	}}
+	var mu sync.Mutex
+	var queries []string
+	stream := &fakeProvider{name: "aniwatch", searchFn: func(query string) (provider.SearchPage, error) {
+		mu.Lock()
+		queries = append(queries, query)
+		mu.Unlock()
+		if query == "Attack on Titan" {
+			return provider.SearchPage{Results: []provider.SearchResult{{ID: "20035", Title: "Attack on Titan"}}}, nil
+		}
+		return provider.SearchPage{}, context.DeadlineExceeded
+	}}
+	s := &server{
+		providers:   map[string]provider.Provider{"anilist": meta, "aniwatch": stream},
+		searchCache: cache.New[provider.SearchPage](500, searchCacheTTL),
+	}
+	rec := httptest.NewRecorder()
+	s.handleUnifiedSearch(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=Shingeki+no+Kyojin&providers=anilist,aniwatch", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Results []unifiedResult   `json:"results"`
+		Errors  map[string]string `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Results) != 1 || got.Results[0].Title != "Attack on Titan" {
+		t.Fatalf("results = %+v", got.Results)
+	}
+	if len(got.Results[0].Providers) != 2 || got.Results[0].Providers["aniwatch"].ID != "20035" {
+		t.Errorf("providers = %+v", got.Results[0].Providers)
+	}
+	if _, ok := got.Errors["aniwatch"]; ok {
+		t.Errorf("expansion success should clear provider error: %+v", got.Errors)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 || queries[0] != "Shingeki no Kyojin" || queries[1] != "Attack on Titan" {
+		t.Errorf("aniwatch queries = %+v, want original + alias", queries)
+	}
+}
+
+func TestUnifiedMatchExpandsAlternateTitle(t *testing.T) {
+	meta := &fakeProvider{name: "anilist", caps: []string{"search", "metadata"}, searchFn: func(query string) (provider.SearchPage, error) {
+		if query != "Gintama: THE VERY FINAL" {
+			return provider.SearchPage{}, nil
+		}
+		return provider.SearchPage{Results: []provider.SearchResult{{
+			ID: "114129", Title: "Gintama: THE VERY FINAL", Aliases: []string{"Gintama: The Final"},
+			Image: "https://img/meta.jpg",
+		}}}, nil
+	}}
+	var mu sync.Mutex
+	var aniwatchQueries []string
+	aniwatch := &fakeProvider{name: "aniwatch", searchFn: func(query string) (provider.SearchPage, error) {
+		mu.Lock()
+		aniwatchQueries = append(aniwatchQueries, query)
+		mu.Unlock()
+		if query == "Gintama: The Final" {
+			return provider.SearchPage{Results: []provider.SearchResult{{ID: "33012", Title: "Gintama: The Final"}}}, nil
+		}
+		return provider.SearchPage{}, nil
+	}}
+	aniyan := &fakeProvider{name: "aniyan", page: provider.SearchPage{
+		Results: []provider.SearchResult{{ID: "gintama-the-final", Title: "Gintama: The Final"}},
+	}}
+	s := &server{
+		providers:   map[string]provider.Provider{"anilist": meta, "aniwatch": aniwatch, "aniyan": aniyan},
+		searchCache: cache.New[provider.SearchPage](500, searchCacheTTL),
+	}
+	rec := httptest.NewRecorder()
+	s.handleUnifiedMatch(rec, httptest.NewRequest(http.MethodGet, "/api/match?title=Gintama%3A+THE+VERY+FINAL&providers=anilist,aniwatch,aniyan", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Match *unifiedResult `json:"match"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Match == nil {
+		t.Fatal("match = nil")
+	}
+	if got.Match.Title != "Gintama: THE VERY FINAL" {
+		t.Errorf("match title = %q", got.Match.Title)
+	}
+	if len(got.Match.Providers) != 3 ||
+		got.Match.Providers["anilist"].ID != "114129" ||
+		got.Match.Providers["aniwatch"].ID != "33012" ||
+		got.Match.Providers["aniyan"].ID != "gintama-the-final" {
+		t.Errorf("match providers = %+v", got.Match.Providers)
+	}
+	// aniyan already returned the alternate title, so only aniwatch needed
+	// expansion; it tried the original query then the alias.
+	if n := atomic.LoadInt32(&aniyan.calls); n != 1 {
+		t.Errorf("aniyan calls = %d, want 1 (no expansion needed)", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(aniwatchQueries) != 2 || aniwatchQueries[0] != "Gintama: THE VERY FINAL" || aniwatchQueries[1] != "Gintama: The Final" {
+		t.Errorf("aniwatch queries = %+v", aniwatchQueries)
 	}
 }
 
@@ -544,6 +776,38 @@ type panickyProvider struct{ *fakeProvider }
 
 func (p *panickyProvider) Search(context.Context, string, url.Values) (provider.SearchPage, error) {
 	panic("boom")
+}
+
+func TestFetchPagesReturnsPartialResultsOnDeadline(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	fast := &fakeProvider{name: "fast", page: provider.SearchPage{
+		Results: []provider.SearchResult{{ID: "1", Title: "Naruto"}},
+		HasMore: true,
+	}}
+	slow := &fakeProvider{name: "slow", searchFn: func(string) (provider.SearchPage, error) {
+		<-release
+		return provider.SearchPage{}, nil
+	}}
+	s := &server{providers: map[string]provider.Provider{"fast": fast, "slow": slow}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	pages, errs, hasMore := s.fetchPages(ctx, []string{"fast", "slow"}, func(ctx context.Context, _ string, p provider.Provider) (provider.SearchPage, error) {
+		return p.Search(ctx, "naruto", nil)
+	})
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("fetchPages blocked for %v past deadline", elapsed)
+	}
+	if len(pages) != 1 || pages["fast"].Results[0].ID != "1" || !hasMore {
+		t.Errorf("partial pages = %+v hasMore=%v", pages, hasMore)
+	}
+	if errs["slow"] == "" {
+		t.Errorf("slow provider should be reported in errors: %+v", errs)
+	}
+	if _, ok := errs["fast"]; ok {
+		t.Errorf("fast provider should not have an error: %+v", errs)
+	}
 }
 
 func TestUnifiedSearchSurvivesProviderPanic(t *testing.T) {

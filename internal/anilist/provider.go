@@ -24,6 +24,7 @@ func (p *Provider) Info() provider.Info {
 // sections maps the gateway's unified catalog sections to AniList GraphQL
 // sorts and status filters. Unknown sections fall back to the top-rated list.
 var sections = map[string]struct{ sort, status string }{
+	"trending": {"TRENDING_DESC", ""},
 	"top":      {"SCORE_DESC", ""},
 	"popular":  {"POPULARITY_DESC", ""},
 	"latest":   {"SCORE_DESC", "RELEASING"},
@@ -41,9 +42,12 @@ type pageInfoT struct {
 type mediaT struct {
 	ID    int `json:"id"`
 	Title struct {
-		Romaji  string `json:"romaji"`
-		English string `json:"english"`
+		Romaji        string `json:"romaji"`
+		English       string `json:"english"`
+		Native        string `json:"native"`
+		UserPreferred string `json:"userPreferred"`
 	} `json:"title"`
+	Synonyms   []string `json:"synonyms"`
 	CoverImage struct {
 		ExtraLarge string `json:"extraLarge"`
 	} `json:"coverImage"`
@@ -55,7 +59,7 @@ type mediaT struct {
 	Genres      []string `json:"genres"`
 }
 
-const mediaFields = `id title{romaji english} coverImage{extraLarge} format status seasonYear episodes description genres`
+const mediaFields = `id title{romaji english native userPreferred} synonyms coverImage{extraLarge} format status seasonYear episodes description genres`
 
 // searchQuery is shared by Search and Catalog; only the variables differ.
 const searchQuery = `query ($page:Int,$perPage:Int,$search:String,$sort:[MediaSort],$status:MediaStatus){
@@ -152,9 +156,20 @@ func toResult(m mediaT) provider.SearchResult {
 	if title == "" {
 		title = m.Title.Romaji
 	}
+	if title == "" {
+		title = m.Title.UserPreferred
+	}
+	if title == "" {
+		title = m.Title.Native
+	}
+	candidates := make([]string, 0, 4+len(m.Synonyms))
+	candidates = append(candidates, m.Title.Romaji, m.Title.English, m.Title.UserPreferred)
+	candidates = append(candidates, m.Synonyms...)
+	candidates = append(candidates, m.Title.Native)
 	return provider.SearchResult{
 		ID:          strconv.Itoa(m.ID),
 		Title:       title,
+		Aliases:     provider.Aliases(title, candidates...),
 		Image:       m.CoverImage.ExtraLarge,
 		Format:      m.Format,
 		Status:      formatStatus(m.Status),

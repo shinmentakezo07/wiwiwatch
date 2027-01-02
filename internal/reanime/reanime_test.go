@@ -135,6 +135,27 @@ const searchFixture = `{"type":"data","nodes":[
   ]}
 ]}`
 
+func TestTitlesFrom(t *testing.T) {
+	got := titlesFrom(map[string]any{
+		"english":        "Attack on Titan",
+		"romaji":         "Shingeki no Kyojin",
+		"native":         "進撃の巨人",
+		"user_preferred": "Shingeki no Kyojin",
+	})
+	want := []string{"Attack on Titan", "Shingeki no Kyojin", "進撃の巨人"}
+	if len(got) != len(want) {
+		t.Fatalf("titlesFrom = %+v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("titlesFrom[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if s := titlesFrom("Naruto"); len(s) != 1 || s[0] != "Naruto" {
+		t.Errorf("titlesFrom(string) = %+v", s)
+	}
+}
+
 func TestSearch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/search/__data.json" || r.URL.Query().Get("q") != "naruto" {

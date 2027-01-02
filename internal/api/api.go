@@ -252,10 +252,7 @@ func (s *server) fetchThumbnails(ctx context.Context, title string) map[int]stri
 	}
 	bestID, best := "", 0
 	for _, r := range page.Results {
-		sc := titlematch.Score(title, r.Title)
-		if sc < 50 {
-			sc = titlematch.PrefixScore(title, r.Title)
-		}
+		sc := titlematch.MatchScore(title, r.Titles()...)
 		if sc > best {
 			best, bestID = sc, r.ID
 		}
@@ -531,7 +528,9 @@ type unifiedResult struct {
 	Genres          []string                         `json:"genres,omitempty"`
 	Providers       map[string]provider.SearchResult `json:"providers"`
 
-	score int // internal ranking for catalog results
+	score    int      // internal ranking for catalog results
+	aliases  []string // every known title/alias for the group
+	fromMeta bool     // metadata fields came from a metadata provider
 }
 
 // selectProviders returns provider names in stable order, optionally filtered
@@ -581,94 +580,246 @@ func (s *server) fetchPages(ctx context.Context, names []string, call func(ctx c
 	pages := make(map[string]provider.SearchPage, len(names))
 	errs := map[string]string{}
 	hasMore := false
-	for range names {
-		o := <-ch
-		if o.err != nil {
-			errs[o.name] = o.err.Error()
-			continue
-		}
-		pages[o.name] = o.page
-		if o.page.HasMore {
-			hasMore = true
+	pending := make(map[string]bool, len(names))
+	for _, n := range names {
+		pending[n] = true
+	}
+	for len(pending) > 0 {
+		select {
+		case o := <-ch:
+			delete(pending, o.name)
+			if o.err != nil {
+				errs[o.name] = o.err.Error()
+				continue
+			}
+			pages[o.name] = o.page
+			if o.page.HasMore {
+				hasMore = true
+			}
+		case <-ctx.Done():
+			// A provider can block past the deadline when it shares an
+			// in-flight call with another request (cache.Group waits for the
+			// initiating context); return partial results instead of hanging.
+			for n := range pending {
+				errs[n] = ctx.Err().Error()
+			}
+			return pages, errs, hasMore
 		}
 	}
 	return pages, errs, hasMore
 }
 
-// buildUnified groups provider results by normalized title. q is the search
+type unifiedEntry struct {
+	name  string
+	idx   int
+	total int
+	r     provider.SearchResult
+	meta  bool
+}
+
+// buildUnified groups provider results by canonical title. q is the search
 // query (empty for catalog requests); catalog results rank by provider
 // coverage and list position instead of query relevance.
 func buildUnified(q string, names []string, pages map[string]provider.SearchPage) []*unifiedResult {
-	groups := map[string]*unifiedResult{}
-	order := make([]string, 0)
+	return buildUnifiedWith(q, names, pages, nil)
+}
+
+// buildUnified is the server-aware variant: it knows which providers are
+// metadata-only and prefers their richer fields when groups merge.
+func (s *server) buildUnified(q string, names []string, pages map[string]provider.SearchPage) []*unifiedResult {
+	return buildUnifiedWith(q, names, pages, s.isDataProvider)
+}
+
+// buildUnifiedWith flattens provider pages and unions entries that share a
+// canonical key, an alias key, or a plural-insensitive loose key. Listings
+// that use different title variants (English vs romaji, "Titan" vs "Titans",
+// provider qualifiers) land in one row, with metadata-provider fields
+// preferred for the merged card.
+func buildUnifiedWith(q string, names []string, pages map[string]provider.SearchPage, isMeta func(string) bool) []*unifiedResult {
+	var entries []unifiedEntry
 	for _, name := range names {
 		pg, ok := pages[name]
 		if !ok {
 			continue
 		}
+		meta := isMeta != nil && isMeta(name)
 		for idx, r := range pg.Results {
-			key := titlematch.GroupKey(r.Title)
-			if key == "" {
-				key = strings.ToLower(strings.TrimSpace(r.ID))
-			}
-			if key == "" {
+			if len(r.Titles()) == 0 && strings.TrimSpace(r.ID) == "" {
 				continue
 			}
-			g, exists := groups[key]
-			if !exists {
-				g = &unifiedResult{
-					Title:           r.Title,
-					NormalizedTitle: key,
-					Image:           r.Image,
-					Format:          r.Format,
-					Status:          r.Status,
-					Year:            r.Year,
-					Episodes:        r.Episodes,
-					Description:     r.Description,
-					Genres:          r.Genres,
-					Providers:       map[string]provider.SearchResult{},
-				}
-				groups[key] = g
-				order = append(order, key)
-			} else {
-				if q != "" && titlematch.Rank(q, r.Title) > titlematch.Rank(q, g.Title) {
-					g.Title = r.Title
-				}
-				if g.Image == "" {
-					g.Image = r.Image
-				}
-				if g.Format == "" {
-					g.Format = r.Format
-				}
-				if g.Status == "" {
-					g.Status = r.Status
-				}
-				if g.Year == 0 {
-					g.Year = r.Year
-				}
-				if g.Episodes == 0 {
-					g.Episodes = r.Episodes
-				}
-				if g.Description == "" && r.Description != "" {
-					g.Description = r.Description
-				}
-				if len(g.Genres) == 0 && len(r.Genres) > 0 {
-					g.Genres = r.Genres
+			entries = append(entries, unifiedEntry{name: name, idx: idx, total: len(pg.Results), r: r, meta: meta})
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	parent := make([]int, len(entries))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra == rb {
+			return
+		}
+		if ra < rb {
+			parent[rb] = ra
+		} else {
+			parent[ra] = rb
+		}
+	}
+	keyOwner := map[string]int{}
+	looseOwner := map[string]int{}
+	for i, e := range entries {
+		titles := e.r.Titles()
+		if len(titles) == 0 {
+			titles = []string{strings.TrimSpace(e.r.ID)}
+		}
+		for _, t := range titles {
+			if key := titlematch.GroupKey(t); key != "" {
+				if owner, ok := keyOwner[key]; ok {
+					union(i, owner)
+				} else {
+					keyOwner[key] = i
 				}
 			}
-			g.score += len(pg.Results) - idx
-			if _, dup := g.Providers[name]; !dup {
-				g.Providers[name] = r
+			if loose := titlematch.LooseKey(t); loose != "" {
+				if owner, ok := looseOwner[loose]; ok {
+					union(i, owner)
+				} else {
+					looseOwner[loose] = i
+				}
 			}
 		}
 	}
-	results := make([]*unifiedResult, 0, len(order))
-	for _, key := range order {
-		results = append(results, groups[key])
+	type component struct {
+		entries []unifiedEntry
+	}
+	compIndex := map[int]int{}
+	var comps []*component
+	for i, e := range entries {
+		root := find(i)
+		if ci, ok := compIndex[root]; ok {
+			comps[ci].entries = append(comps[ci].entries, e)
+		} else {
+			compIndex[root] = len(comps)
+			comps = append(comps, &component{entries: []unifiedEntry{e}})
+		}
+	}
+	results := make([]*unifiedResult, 0, len(comps))
+	for _, comp := range comps {
+		g := &unifiedResult{Providers: map[string]provider.SearchResult{}}
+		seenAlias := map[string]bool{}
+		addAlias := func(t string) {
+			t = strings.TrimSpace(t)
+			if t == "" {
+				return
+			}
+			key := strings.ToLower(t)
+			if seenAlias[key] {
+				return
+			}
+			seenAlias[key] = true
+			g.aliases = append(g.aliases, t)
+		}
+		titleRank := 0
+		titleFromMeta := false
+		for _, e := range comp.entries {
+			titles := e.r.Titles()
+			rank := 0
+			if q != "" {
+				rank = titlematch.RankAny(q, titles...)
+			}
+			if e.r.Title != "" {
+				replaceTitle := g.Title == ""
+				if !replaceTitle {
+					if q != "" {
+						if rank > titleRank || (rank == titleRank && e.meta && !titleFromMeta) {
+							replaceTitle = true
+						}
+					} else if e.meta && !titleFromMeta {
+						replaceTitle = true
+					}
+				}
+				if replaceTitle {
+					g.Title = e.r.Title
+					titleRank = rank
+					titleFromMeta = e.meta
+				}
+			}
+			canReplace := func(empty bool) bool {
+				return empty || (e.meta && !g.fromMeta)
+			}
+			if e.r.Image != "" && canReplace(g.Image == "") {
+				g.Image = e.r.Image
+			}
+			if e.r.Format != "" && canReplace(g.Format == "") {
+				g.Format = e.r.Format
+			}
+			if e.r.Status != "" && canReplace(g.Status == "") {
+				g.Status = e.r.Status
+			}
+			if e.r.Year != 0 && canReplace(g.Year == 0) {
+				g.Year = e.r.Year
+			}
+			if e.r.Episodes != 0 && canReplace(g.Episodes == 0) {
+				g.Episodes = e.r.Episodes
+			}
+			if e.r.Description != "" && canReplace(g.Description == "") {
+				g.Description = e.r.Description
+			}
+			if len(e.r.Genres) > 0 && canReplace(len(g.Genres) == 0) {
+				g.Genres = append([]string(nil), e.r.Genres...)
+			}
+			if e.meta {
+				g.fromMeta = true
+			}
+			for _, t := range titles {
+				addAlias(t)
+			}
+			if _, dup := g.Providers[e.name]; !dup {
+				g.Providers[e.name] = e.r
+			}
+			g.score += e.total - e.idx
+		}
+		if g.Title == "" && len(g.aliases) > 0 {
+			g.Title = g.aliases[0]
+		}
+		if g.Title == "" {
+			for _, r := range g.Providers {
+				if r.Title != "" {
+					g.Title = r.Title
+					break
+				}
+			}
+		}
+		key := titlematch.GroupKey(g.Title)
+		if key == "" {
+			for _, r := range g.Providers {
+				if id := strings.ToLower(strings.TrimSpace(r.ID)); id != "" {
+					key = id
+					break
+				}
+			}
+		}
+		if key == "" {
+			continue
+		}
+		g.NormalizedTitle = key
+		results = append(results, g)
 	}
 	sort.SliceStable(results, func(i, j int) bool {
 		if q != "" {
-			ri, rj := titlematch.Rank(q, results[i].Title), titlematch.Rank(q, results[j].Title)
+			ri := titlematch.RankAny(q, results[i].aliases...)
+			rj := titlematch.RankAny(q, results[j].aliases...)
 			if ri != rj {
 				return ri > rj
 			}
@@ -763,16 +914,28 @@ func (s *server) handleUnifiedSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "no known providers selected")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	pages, errs, hasMore := s.fetchPages(ctx, names, func(ctx context.Context, name string, p provider.Provider) (provider.SearchPage, error) {
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, 20*time.Second)
+	pages, errs, hasMore := s.fetchPages(fetchCtx, names, func(ctx context.Context, name string, p provider.Provider) (provider.SearchPage, error) {
 		return s.cachedSearch(ctx, name, p, q, opts)
 	})
+	fetchCancel()
+	pages = s.expandUnifiedPages(ctx, q, names, pages, opts)
+	for name := range pages {
+		delete(errs, name)
+	}
+	for _, pg := range pages {
+		if pg.HasMore {
+			hasMore = true
+			break
+		}
+	}
 	resp := map[string]any{
 		"query":   q,
 		"page":    page,
 		"perPage": perPage,
-		"results": buildUnified(q, names, pages),
+		"results": s.buildUnified(q, names, pages),
 		"hasMore": hasMore,
 	}
 	if len(errs) > 0 {
@@ -804,7 +967,7 @@ func (s *server) handleUnifiedCatalog(w http.ResponseWriter, r *http.Request) {
 		"section": section,
 		"page":    page,
 		"perPage": perPage,
-		"results": buildUnified("", names, pages),
+		"results": s.buildUnified("", names, pages),
 		"hasMore": hasMore,
 	}
 	if len(errs) > 0 {
@@ -827,26 +990,238 @@ func (s *server) isDataProvider(name string) bool {
 	return false
 }
 
-// titleMatchScore scores query against a unified group. Canonical group-key
-// equality scores 100, then strict Score, then PrefixScore as a last resort.
+const (
+	maxExpansionTargets = 3
+	maxExpansionQueries = 3
+)
+
+// searchExpansionPlan holds alternate queries derived from matching provider
+// results plus every known title variant of the target work.
+type searchExpansionPlan struct {
+	queries []string
+	targets []string
+}
+
+// searchExpansions derives alternate search queries and known title variants
+// from provider results that already match q (metadata aliases, romaji/English
+// titles, synonyms). Providers that index a different title variant can then
+// be searched too.
+func searchExpansions(q string, names []string, pages map[string]provider.SearchPage, isMeta func(string) bool) searchExpansionPlan {
+	type candidate struct {
+		score int
+		order int
+		idx   int
+		r     provider.SearchResult
+	}
+	var cands []candidate
+	for order, name := range names {
+		pg, ok := pages[name]
+		if !ok {
+			continue
+		}
+		meta := isMeta != nil && isMeta(name)
+		for idx, r := range pg.Results {
+			if !meta && len(r.Aliases) == 0 {
+				continue
+			}
+			sc := titlematch.MatchScore(q, r.Titles()...)
+			if sc < 40 {
+				continue
+			}
+			cands = append(cands, candidate{score: sc, order: order, idx: idx, r: r})
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		if cands[i].order != cands[j].order {
+			return cands[i].order < cands[j].order
+		}
+		return cands[i].idx < cands[j].idx
+	})
+	qKey, qLoose := titlematch.GroupKey(q), titlematch.LooseKey(q)
+	seenQuery := map[string]bool{titlematch.Norm(q): true}
+	seenTarget := map[string]bool{}
+	seenTitle := map[string]bool{}
+	var plan searchExpansionPlan
+	addTarget := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			return
+		}
+		key := strings.ToLower(t)
+		if seenTitle[key] {
+			return
+		}
+		seenTitle[key] = true
+		plan.targets = append(plan.targets, t)
+	}
+	addQuery := func(t string) {
+		if len(plan.queries) >= maxExpansionQueries {
+			return
+		}
+		t = strings.TrimSpace(t)
+		if t == "" || len(t) > 200 {
+			return
+		}
+		norm := titlematch.Norm(t)
+		if norm == "" || seenQuery[norm] {
+			return
+		}
+		if key := titlematch.GroupKey(t); key != "" && key == qKey {
+			return
+		}
+		if loose := titlematch.LooseKey(t); loose != "" && loose == qLoose {
+			return
+		}
+		seenQuery[norm] = true
+		plan.queries = append(plan.queries, t)
+	}
+	works := 0
+	for _, c := range cands {
+		if works >= maxExpansionTargets {
+			break
+		}
+		key := titlematch.LooseKey(c.r.Title)
+		if key == "" {
+			key = titlematch.GroupKey(c.r.Title)
+		}
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(c.r.ID))
+		}
+		if seenTarget[key] {
+			continue
+		}
+		seenTarget[key] = true
+		works++
+		for _, t := range c.r.Titles() {
+			addTarget(t)
+		}
+		addQuery(c.r.Title)
+		for _, a := range c.r.Aliases {
+			addQuery(a)
+		}
+	}
+	return plan
+}
+
+// pageMatchesAny reports whether page carries a result strongly matching any
+// of targets (canonical/loose title match or strict Score >= 50).
+func pageMatchesAny(pg provider.SearchPage, targets []string) bool {
+	for _, r := range pg.Results {
+		titles := r.Titles()
+		for _, target := range targets {
+			if titlematch.MatchScore(target, titles...) >= 50 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// expandUnifiedPages searches streaming providers that found no match for q
+// (or any known alias of the target work) with alternate metadata-derived
+// queries, merging any new results into their pages.
+func (s *server) expandUnifiedPages(ctx context.Context, q string, names []string, pages map[string]provider.SearchPage, opts url.Values) map[string]provider.SearchPage {
+	if q == "" || len(pages) == 0 {
+		return pages
+	}
+	plan := searchExpansions(q, names, pages, s.isDataProvider)
+	if len(plan.queries) == 0 {
+		return pages
+	}
+	targets := append([]string{q}, plan.targets...)
+	var need []string
+	for _, name := range names {
+		if s.isDataProvider(name) {
+			continue
+		}
+		if pg, ok := pages[name]; ok && pageMatchesAny(pg, targets) {
+			continue
+		}
+		need = append(need, name)
+	}
+	if len(need) == 0 {
+		return pages
+	}
+	type outcome struct {
+		name string
+		page provider.SearchPage
+		ok   bool
+	}
+	ch := make(chan outcome, len(need))
+	for _, name := range need {
+		p := s.providers[name]
+		go func(name string, p provider.Provider) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					ch <- outcome{name: name}
+				}
+			}()
+			for _, query := range plan.queries {
+				pg, err := s.cachedSearch(ctx, name, p, query, opts)
+				if err != nil || len(pg.Results) == 0 || !pageMatchesAny(pg, targets) {
+					continue
+				}
+				ch <- outcome{name: name, page: pg, ok: true}
+				return
+			}
+			ch <- outcome{name: name}
+		}(name, p)
+	}
+	for remaining := len(need); remaining > 0; remaining-- {
+		select {
+		case o := <-ch:
+			if !o.ok {
+				continue
+			}
+			existing, ok := pages[o.name]
+			if !ok {
+				pages[o.name] = o.page
+				continue
+			}
+			merged := existing
+			merged.Results = append([]provider.SearchResult(nil), existing.Results...)
+			seen := map[string]bool{}
+			for _, r := range existing.Results {
+				seen[resultKey(r)] = true
+			}
+			for _, r := range o.page.Results {
+				key := resultKey(r)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				merged.Results = append(merged.Results, r)
+			}
+			merged.HasMore = existing.HasMore || o.page.HasMore
+			pages[o.name] = merged
+		case <-ctx.Done():
+			return pages
+		}
+	}
+	return pages
+}
+
+func resultKey(r provider.SearchResult) string {
+	if id := strings.TrimSpace(r.ID); id != "" {
+		return "id:" + id
+	}
+	return "t:" + strings.ToLower(strings.TrimSpace(r.Title))
+}
+
+// titleMatchScore scores query against a unified group's title, aliases and
+// provider listings. Canonical (or loose plural) equality wins, then strict
+// Score, then PrefixScore as a last resort.
 func titleMatchScore(query string, r *unifiedResult) int {
-	qk := titlematch.GroupKey(query)
-	score := func(candidate string) int {
-		if qk != "" && titlematch.GroupKey(candidate) == qk {
-			return 100
-		}
-		if sc := titlematch.Score(query, candidate); sc >= 50 {
-			return sc
-		}
-		return titlematch.PrefixScore(query, candidate)
-	}
-	best := score(r.Title)
+	candidates := make([]string, 0, 1+len(r.aliases)+2*len(r.Providers))
+	candidates = append(candidates, r.Title)
+	candidates = append(candidates, r.aliases...)
 	for _, p := range r.Providers {
-		if sc := score(p.Title); sc > best {
-			best = sc
-		}
+		candidates = append(candidates, p.Titles()...)
 	}
-	return best
+	return titlematch.MatchScore(query, candidates...)
 }
 
 // findUnifiedMatch picks the best group for title from unified results.
@@ -867,7 +1242,9 @@ func (s *server) findUnifiedMatch(title string, results []*unifiedResult) *unifi
 		if sc < 45 {
 			continue
 		}
-		if best == nil || sc > bestScore || (sc == bestScore && hasStream(r) && !hasStream(best)) {
+		if best == nil || sc > bestScore ||
+			(sc == bestScore && hasStream(r) && !hasStream(best)) ||
+			(sc == bestScore && hasStream(r) == hasStream(best) && len(r.Providers) > len(best.Providers)) {
 			best, bestScore = r, sc
 		}
 	}
@@ -900,12 +1277,15 @@ func (s *server) handleUnifiedMatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "no known providers selected")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	pages, _, _ := s.fetchPages(ctx, names, func(ctx context.Context, name string, p provider.Provider) (provider.SearchPage, error) {
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, 20*time.Second)
+	pages, _, _ := s.fetchPages(fetchCtx, names, func(ctx context.Context, name string, p provider.Provider) (provider.SearchPage, error) {
 		return s.cachedSearch(ctx, name, p, title, matchOpts)
 	})
-	results := buildUnified(title, names, pages)
+	fetchCancel()
+	pages = s.expandUnifiedPages(ctx, title, names, pages, matchOpts)
+	results := s.buildUnified(title, names, pages)
 	writeJSON(w, http.StatusOK, map[string]any{"match": s.findUnifiedMatch(title, results)})
 }
 

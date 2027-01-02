@@ -12,6 +12,9 @@ export const PROVIDER_ORDER = ['aniyan', 'aniwatch', 'miruro', 'reanime', 'anili
 // They must not be offered as watch sources.
 export const DATA_PROVIDERS = ['anilist', 'jikan']
 
+// Providers that can resolve playback, in the order sources are offered.
+export const STREAMING_PROVIDERS = PROVIDER_ORDER.filter((p) => !DATA_PROVIDERS.includes(p))
+
 export function isDataProvider(name: string): boolean {
   return DATA_PROVIDERS.includes(name)
 }

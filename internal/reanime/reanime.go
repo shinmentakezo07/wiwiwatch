@@ -115,6 +115,7 @@ func (p *Provider) Search(ctx context.Context, query string, opts url.Values) (p
 			out = append(out, provider.SearchResult{
 				ID:       slug,
 				Title:    title,
+				Aliases:  provider.Aliases(title, titlesFrom(r["title"])...),
 				Slug:     slug,
 				URL:      p.C.Base + "/anime/" + url.PathEscape(slug),
 				Image:    image,
@@ -173,9 +174,11 @@ func (p *Provider) Catalog(ctx context.Context, section string, opts url.Values)
 				image = v
 			}
 		}
+		title := titleFrom(r["title"])
 		all = append(all, provider.SearchResult{
 			ID:          slug,
-			Title:       titleFrom(r["title"]),
+			Title:       title,
+			Aliases:     provider.Aliases(title, titlesFrom(r["title"])...),
 			Slug:        slug,
 			URL:         p.C.Base + "/anime/" + url.PathEscape(slug),
 			Image:       image,
@@ -191,16 +194,36 @@ func (p *Provider) Catalog(ctx context.Context, section string, opts url.Values)
 }
 
 func titleFrom(v any) string {
+	titles := titlesFrom(v)
+	if len(titles) == 0 {
+		return ""
+	}
+	return titles[0]
+}
+
+func titlesFrom(v any) []string {
 	m, ok := v.(map[string]any)
 	if !ok {
-		return str(v)
-	}
-	for _, k := range []string{"english", "user_preferred", "romaji", "native"} {
-		if s := str(m[k]); s != "" {
-			return s
+		if s := str(v); s != "" {
+			return []string{s}
 		}
+		return nil
 	}
-	return ""
+	out := make([]string, 0, 4)
+	seen := map[string]bool{}
+	for _, k := range []string{"english", "user_preferred", "romaji", "native"} {
+		s := str(m[k])
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func str(v any) string {

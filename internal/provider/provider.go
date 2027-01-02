@@ -83,8 +83,12 @@ type Info struct {
 // SearchResult is one catalog hit. ID is the value to pass to
 // /api/{provider}/episodes/{id}; Slug/URL are informational.
 type SearchResult struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	// Aliases holds alternate titles (romaji, english, synonyms, native) a
+	// provider knows for the same work. It is internal metadata for unified
+	// grouping, ranking and search expansion, not part of the wire format.
+	Aliases     []string `json:"-"`
 	Slug        string   `json:"slug,omitempty"`
 	URL         string   `json:"url,omitempty"`
 	Image       string   `json:"image,omitempty"`
@@ -94,6 +98,50 @@ type SearchResult struct {
 	Episodes    int      `json:"episodes,omitempty"`
 	Description string   `json:"description,omitempty"`
 	Genres      []string `json:"genres,omitempty"`
+}
+
+// Titles returns the display title followed by its aliases, trimmed and
+// deduped case-insensitively.
+func (r SearchResult) Titles() []string {
+	out := make([]string, 0, 1+len(r.Aliases))
+	seen := map[string]bool{}
+	for _, t := range append([]string{r.Title}, r.Aliases...) {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, t)
+	}
+	return out
+}
+
+// Aliases builds a SearchResult.Aliases list: trimmed, deduped
+// case-insensitively and excluding the primary title.
+func Aliases(primary string, candidates ...string) []string {
+	primary = strings.TrimSpace(primary)
+	seen := map[string]bool{}
+	if primary != "" {
+		seen[strings.ToLower(primary)] = true
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		key := strings.ToLower(c)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
+	}
+	return out
 }
 
 // SearchPage is one page of search results plus paging metadata.
