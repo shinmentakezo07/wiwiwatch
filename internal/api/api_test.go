@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -930,7 +931,8 @@ func TestUserStateRoundTrip(t *testing.T) {
 		"history":[{"provider":"aniwatch","animeId":"1","title":"T","episodeId":"2","episodeNumber":3,"progress":5,"duration":10,"updatedAt":1}],
 		"progress":{"aniwatch":{"2":[5,10]}},
 		"autoplay":false,
-		"recents":["one piece"]
+		"recents":["one piece"],
+		"watchlist":[{"provider":"aniwatch","animeId":"1","title":"T","image":"https://img/1.jpg"}]
 	}`))
 	req.Header.Set("Cookie", "kaze_uid="+cookie)
 	rec = httptest.NewRecorder()
@@ -944,7 +946,7 @@ func TestUserStateRoundTrip(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	body := rec.Body.String()
-	for _, want := range []string{`"animeId":"1"`, `"2":[5,10]`, `"autoplay":false`, `"one piece"`} {
+	for _, want := range []string{`"animeId":"1"`, `"2":[5,10]`, `"autoplay":false`, `"one piece"`, `"watchlist":[{"provider":"aniwatch","animeId":"1","title":"T","image":"https://img/1.jpg"}]`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("state missing %s: %s", want, body)
 		}
@@ -959,7 +961,93 @@ func TestUserStateRoundTrip(t *testing.T) {
 	req.Header.Set("Cookie", "kaze_uid="+cookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if body = rec.Body.String(); strings.Contains(body, "one piece") || strings.Contains(body, `"2":[5,10]`) {
+	body = rec.Body.String()
+	if strings.Contains(body, "one piece") || strings.Contains(body, `"2":[5,10]`) || strings.Contains(body, "https://img/1.jpg") {
 		t.Errorf("state not cleared: %s", body)
+	}
+	if !strings.Contains(body, `"watchlist":null`) {
+		t.Errorf("watchlist not cleared: %s", body)
+	}
+}
+
+func TestUserWatchlistDedupeAndCap(t *testing.T) {
+	h := New()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user", nil))
+	cookie := ""
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "kaze_uid" {
+			cookie = c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("no kaze_uid cookie set")
+	}
+	post := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/user", strings.NewReader(body))
+		req.Header.Set("Cookie", "kaze_uid="+cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("post status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	get := func() []WatchlistEntry {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/user", nil)
+		req.Header.Set("Cookie", "kaze_uid="+cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get status=%d", rec.Code)
+		}
+		var state struct {
+			Watchlist []WatchlistEntry `json:"watchlist"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+			t.Fatalf("decode state: %v (%s)", err, rec.Body.String())
+		}
+		return state.Watchlist
+	}
+
+	// Duplicates collapse on provider+animeId, keeping the first entry;
+	// the same animeId under another provider stays a distinct entry.
+	post(`{"watchlist":[
+		{"provider":"anilist","animeId":"20","title":"Naruto","image":"https://img/n.jpg"},
+		{"provider":"anilist","animeId":"20","title":"Duplicate"},
+		{"provider":"aniwatch","animeId":"20","title":"Naruto"}
+	]}`)
+	list := get()
+	if len(list) != 2 {
+		t.Fatalf("watchlist len=%d, want 2: %+v", len(list), list)
+	}
+	if list[0].Title != "Naruto" || list[0].Image != "https://img/n.jpg" || list[1].Provider != "aniwatch" {
+		t.Errorf("unexpected deduped watchlist: %+v", list)
+	}
+
+	// Partial updates leave the watchlist alone.
+	post(`{"autoplay":false}`)
+	if list = get(); len(list) != 2 {
+		t.Errorf("watchlist changed after unrelated POST: %+v", list)
+	}
+
+	// Entries beyond 100 are dropped (including duplicates in the payload).
+	entries := make([]WatchlistEntry, 0, 110)
+	for i := 0; i < 105; i++ {
+		entries = append(entries, WatchlistEntry{Provider: "jikan", AnimeID: fmt.Sprintf("%d", i), Title: fmt.Sprintf("Show %d", i)})
+	}
+	entries = append(entries, WatchlistEntry{Provider: "jikan", AnimeID: "0", Title: "Dup"})
+	payload, err := json.Marshal(map[string]any{"watchlist": entries})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	post(string(payload))
+	list = get()
+	if len(list) != maxWatchlist {
+		t.Fatalf("watchlist len=%d, want %d", len(list), maxWatchlist)
+	}
+	if list[0].AnimeID != "0" || list[len(list)-1].AnimeID != "99" {
+		t.Errorf("unexpected capped watchlist bounds: first=%+v last=%+v", list[0], list[len(list)-1])
 	}
 }
