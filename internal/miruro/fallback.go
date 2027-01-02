@@ -329,6 +329,10 @@ func (p *Provider) gatherCandidates(ctx context.Context, title string) []fallbac
 		if sc < 50 {
 			sc = titlematch.PrefixScore(title, r.Title)
 		}
+		if sc <= 0 && seasonMismatch(title, r.Title) {
+			// Below strict matches, like the prefix tier; only playback uses it.
+			sc = 40
+		}
 		if sc <= 0 {
 			return
 		}
@@ -357,6 +361,50 @@ func (p *Provider) gatherCandidates(ctx context.Context, title string) []fallbac
 		return cands[i].episodes > cands[j].episodes
 	})
 	return cands
+}
+
+// seasonMismatch reports whether a and b are the same series whose trailing
+// "season N" numbering disagrees between metadata sources — AniList's
+// "Gintama Season 3" is aniyan's "Gintama Season 4" — so a below-threshold
+// candidate is still better than no match for playback.
+func seasonMismatch(a, b string) bool {
+	ta, na, ok := splitSeasonTail(titlematch.Norm(a))
+	if !ok {
+		return false
+	}
+	tb, nb, ok := splitSeasonTail(titlematch.Norm(b))
+	if !ok || na == nb {
+		return false
+	}
+	if len(ta) != len(tb) {
+		return false
+	}
+	for i := range ta {
+		if ta[i] != tb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// splitSeasonTail splits the normalized "gintama season 4" into [gintama] and
+// 4. Only the "season|part N" form counts; unqualified titles never match.
+// shortcut: roman numerals ("Gintama°") and "cour N" spellings are not handled.
+func splitSeasonTail(norm string) (base []string, n int, ok bool) {
+	toks := strings.Fields(norm)
+	if len(toks) < 3 {
+		return nil, 0, false
+	}
+	switch toks[len(toks)-2] {
+	case "season", "seasons", "part", "parts":
+	default:
+		return nil, 0, false
+	}
+	n, err := strconv.Atoi(toks[len(toks)-1])
+	if err != nil || n <= 0 {
+		return nil, 0, false
+	}
+	return toks[:len(toks)-2], n, true
 }
 
 // bestMatch returns the cached fallback title for animeID or finds and caches

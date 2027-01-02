@@ -448,6 +448,39 @@ func TestStreamDirectAndHeaders(t *testing.T) {
 	}
 }
 
+func TestSeasonMismatchFallbackForServers(t *testing.T) {
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Attention Required! | Cloudflare", http.StatusForbidden)
+	}))
+	defer blocked.Close()
+
+	fb := fakeFB{
+		search: []provider.SearchResult{
+			{ID: "gintama-season-4-xolmv", Title: "Gintama Season 4", Episodes: 51},
+		},
+		eps: map[string][]provider.Episode{
+			"gintama-season-4-xolmv": {{Number: 1, ID: "gintama-ep1", Title: "Episode 1"}},
+		},
+		servers: map[string][]provider.Server{
+			"gintama-ep1": {{Type: "sub", Name: "Vidstream-2", URL: "https://megaplay.buzz/stream/s-2/12352/sub"}},
+		},
+	}
+	p := &Provider{
+		C:      &Client{Base: blocked.URL, HTTP: blocked.Client(), UserAgent: "test"},
+		titles: map[string]string{"20996": "Gintama Season 3"},
+		aw:     fakeFB{},
+		an:     fb,
+	}
+	// AniList's "Season 3" vs aniyan's "Season 4": same base, different tail.
+	servers, err := p.Servers(context.Background(), "20996:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0].Name != "aniyan · Vidstream-2" {
+		t.Fatalf("season-mismatch servers = %+v", servers)
+	}
+}
+
 func TestCircuitBreakerSkipsOriginAfter403s(t *testing.T) {
 	var hits int32
 	var status int32 = http.StatusForbidden
