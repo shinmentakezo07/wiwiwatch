@@ -133,6 +133,7 @@ export function clampText(text: string, max: number): string {
 export function errorSummary(errors?: Record<string, string>): string {
   if (!errors) return ''
   return Object.entries(errors)
-    .map(([name, msg]) => `${name}: ${msg}`)
+    // Upstream messages often already carry the provider name; don't double it.
+    .map(([name, msg]) => (msg.startsWith(`${name}:`) ? msg : `${name}: ${msg}`))
     .join(' · ')
 }

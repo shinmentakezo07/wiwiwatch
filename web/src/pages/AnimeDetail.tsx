@@ -205,10 +205,29 @@ export function AnimeDetail() {
   const location = useLocation()
   const navigate = useNavigate()
   const stateItem = (location.state as { item?: UnifiedResult } | null)?.item
+  // Direct URL visits (pasted links) carry no router state or saved meta. For
+  // data providers the id is numeric and their search resolves it by ID.
+  const [hydrated, setHydrated] = useState<UnifiedResult | null>(null)
   const item = useMemo<UnifiedResult | null>(
-    () => stateItem ?? loadAnimeMeta(provider, id),
-    [stateItem, provider, id],
+    () => stateItem ?? loadAnimeMeta(provider, id) ?? hydrated,
+    [stateItem, provider, id, hydrated],
   )
+
+  useEffect(() => {
+    if (item || !isDataProvider(provider)) return
+    const ctrl = new AbortController()
+    api
+      .search({ q: id, providers: provider }, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return
+        const hit = res.results.find((r) => r.providers[provider])
+        if (hit) setHydrated({ ...hit, providers: { [provider]: hit.providers[provider] } })
+      })
+      .catch(() => {
+        // No metadata — the page still renders with the raw id as title.
+      })
+    return () => ctrl.abort()
+  }, [item, provider, id])
 
   useEffect(() => {
     if (stateItem) saveAnimeMeta(provider, id, stateItem)
@@ -251,27 +270,13 @@ export function AnimeDetail() {
     if (searchedRef.current !== key) {
       searchedRef.current = key
       api
-        .search({ q: item.title }, ctrl.signal)
+        .match(item.title, ctrl.signal)
         .then((res) => {
           if (ctrl.signal.aborted) return
-          // Exact title group first; fall back to prefix/contains so a title
-          // the backend grouped under a different key still finds its streamers.
-          const hasStream = (r: UnifiedResult) =>
-            Object.keys(r.providers).some((n) => !isDataProvider(n))
-          const norm = (r: UnifiedResult) => r.normalizedTitle || ''
-          const exact = (r: UnifiedResult) => norm(r) === key
-          const fuzzy = (r: UnifiedResult) => {
-            const t = norm(r)
-            return t.startsWith(key) || key.startsWith(t)
-          }
-          const match =
-            res.results.find((r) => exact(r) && hasStream(r)) ??
-            res.results.find(exact) ??
-            res.results.find((r) => hasStream(r) && fuzzy(r))
-          if (match) setSources((prev) => prev ?? match)
+          if (res.match) setSources((prev) => prev ?? res.match)
         })
         .catch(() => {
-          // Search failed — tabs fall back to the saved providers.
+          // Match failed — tabs fall back to the saved providers.
         })
     }
     if (!isDataProvider(provider)) return () => ctrl.abort()

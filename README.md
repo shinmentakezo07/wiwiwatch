@@ -58,8 +58,9 @@ Provider is a path segment: `/api/{provider}/…`.
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/providers` | List providers + capabilities |
-| `GET /api/search?q=…` | Unified cross-provider search (parallel, deduped by normalized title, shows which providers have each title; `providers=a,b`, `page`, `per_page`) |
+| `GET /api/search?q=…` | Unified cross-provider search (parallel, deduped by canonical normalized title, shows which providers have each title; `providers=a,b`, `page`, `per_page`) |
 | `GET /api/catalog?section=…` | Unified catalog browse (`trending`, `popular`, `latest`, `upcoming`, `new`, `top`), deduped across providers; `providers=a,b`, `page`, `per_page` |
+| `GET /api/match?title=…` | Best unified match for a title across all providers (prefers groups with a streaming provider; returns `{"match": …}` or `null`) |
 | `GET /api/{provider}/search?q=…` | Search anime by name → `{results, page, hasMore, total, …}` (`page`, `per_page`) |
 | `GET /api/{provider}/catalog?section=…` | Single-provider catalog section (same paging fields) |
 | `GET /api/{provider}/episodes/{animeId}` | Normalized episode list (cached 10 min). Optional `&title=` on streaming providers merges AniList per-episode thumbnails by title match (failures silent, cached 10 min) |
@@ -108,13 +109,14 @@ merges it from AniList when the request includes the title (see above).
    `/discover/popular`, `/discover/latest`, `/discover/new`,
    `/discover/upcoming`) — a full poster grid with Load more and the same
    picker.
-1. Search by name with scope **all providers** (unified, deduped by title) or a
-   single provider.
+1. Search by name with scope **all providers** (unified, deduped by canonical
+   title variants such as season numbering and `(Dub)` tags) or a single
+   provider.
 2. Click a result → **detail view**: poster, title, format, year, status,
    episode count, genres, synopsis, and provider tabs for sources that have it.
    AniList/MyAnimeList are metadata-only, so they never appear as watch
-   sources; opening a title on one of them automatically re-resolves to the
-   first streaming provider that carries it (searching all sources if needed).
+   sources; opening a title on one of them automatically re-resolves via
+   `GET /api/match?title=…` to the first streaming provider that carries it.
 3. Pick a provider tab → episodes load for that provider (filter/sort, watched
    markers, Continue/Start button; per-episode thumbnails are merged from
    AniList by title match).
@@ -310,7 +312,9 @@ stays with the streaming providers.
   (including `trending`) fall back to `top`.
 - **Search:** `Page.media(search: {q})` returning AniList-keyed IDs (e.g. `20`
   for Naruto), romanized/English title fallback, poster, format, status, year,
-  episode count, genres and HTML-stripped description.
+  episode count, genres and HTML-stripped description. A pure-numeric `q` is
+  resolved directly as an AniList media ID (`Media(id:)`) so direct detail
+  URLs (`/anime/anilist/{id}`) can hydrate their metadata.
 - **Episodes:** requires a numeric AniList ID. Uses `streamingEpisodes` titles
   (trimmed of the `Episode N - ` prefix) when AniList has them, otherwise
   numbers 1..N from `episodes`. Episode IDs are the 1-based episode numbers.
@@ -337,7 +341,9 @@ playable streams.
 - **Search:** `/anime?q=…&sfw=true` returning MAL-keyed IDs (e.g. `1` for
   Cowboy Bebop), English title preferred with romanized fallback, poster,
   format, status, year (falling back to `aired.prop.from.year`), episode
-  count and HTML-stripped synopsis.
+  count and HTML-stripped synopsis. A pure-numeric `q` resolves directly via
+  `GET /anime/{id}` so direct detail URLs (`/anime/jikan/{id}`) can hydrate
+  their metadata.
 - **Episodes:** `GET /anime/{id}/episodes`; episode IDs are the 1-based
   episode numbers.
 - **Servers / streams:** not supported. `servers` returns an error and
@@ -380,7 +386,7 @@ internal/reanime/           reanime client (devalue __data.json + flix), adapter
 internal/anilist/           AniList GraphQL client + metadata-only adapter (shared with miruro fallback)
 internal/jikan/             Jikan REST v4 client + metadata-only adapter (MyAnimeList data)
 internal/cache/             generic bounded TTL cache (search pages, episode lists, fallback servers)
-internal/titlematch/        title normalization + similarity scoring (search ranking, fallback matching)
+internal/titlematch/        title normalization + canonical group keys + similarity scoring (search ranking, fallback matching)
 internal/httpx/             HTTP clients with per-host token-bucket rate limiting
 internal/hls/               playlist rewriter (carries Referer/Origin)
 internal/api/               gateway routes, HLS proxy, viewer state (userdata.go), embedded SPA (internal/api/web/dist, built from web/)

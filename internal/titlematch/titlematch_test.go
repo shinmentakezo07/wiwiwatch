@@ -53,3 +53,24 @@ func TestNorm(t *testing.T) {
 		t.Errorf("Norm = %q", got)
 	}
 }
+
+func TestGroupKey(t *testing.T) {
+	same := [][2]string{
+		{"Attack on Titan 2nd Season", "Attack on Titan Season 2"},
+		{"Mob Psycho 100 S2", "Mob Psycho 100 Season 2"},
+		{"Kaguya-sama: Love & War", "Kaguya-sama: Love and War"},
+		{"Naruto", "NARUTO (Dub)"},
+		{"Bleach (TV)", "Bleach"},
+	}
+	for _, c := range same {
+		if !Same(c[0], c[1]) {
+			t.Errorf("Same(%q, %q) = false, keys %q / %q", c[0], c[1], GroupKey(c[0]), GroupKey(c[1]))
+		}
+	}
+	if Same("Naruto", "Naruto: Shippuden") {
+		t.Error("sequel should stay a separate group")
+	}
+	if Same("", "") {
+		t.Error("empty titles are not the same show")
+	}
+}

@@ -72,9 +72,31 @@ func (p *Provider) Search(ctx context.Context, q string, opts url.Values) (provi
 	if q == "" {
 		return provider.SearchPage{}, nil
 	}
+	// Pure-numeric queries are MAL IDs: resolve the anime directly so a direct
+	// detail URL (/anime/jikan/<id>) can hydrate its metadata.
+	if _, err := strconv.Atoi(q); err == nil {
+		return p.searchByID(ctx, q)
+	}
 	page, perPage := provider.PageOpts(opts, 25)
 	path := fmt.Sprintf("/anime?q=%s&sfw=true&page=%d&limit=%d", url.QueryEscape(q), page, perPage)
 	return p.runPage(ctx, path, page, perPage)
+}
+
+// searchByID answers a numeric query with the single anime for that MAL ID.
+func (p *Provider) searchByID(ctx context.Context, id string) (provider.SearchPage, error) {
+	var out struct {
+		Data animeT `json:"data"`
+	}
+	if err := p.C.GetJSON(ctx, "/anime/"+id, &out); err != nil {
+		return provider.SearchPage{}, err
+	}
+	return provider.SearchPage{
+		Results:    []provider.SearchResult{toResult(out.Data)},
+		Page:       1,
+		PerPage:    1,
+		Total:      1,
+		TotalPages: 1,
+	}, nil
 }
 
 func (p *Provider) Catalog(ctx context.Context, section string, opts url.Values) (provider.SearchPage, error) {

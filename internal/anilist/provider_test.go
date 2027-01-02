@@ -154,6 +154,36 @@ func TestSearch(t *testing.T) {
 	}
 }
 
+func TestSearchNumericQueryResolvesByID(t *testing.T) {
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sent = string(b)
+		_, _ = io.WriteString(w, `{"data":{"Media":{"id":20996,"title":{"romaji":"Re:Zero kara Hajimeru Isekai Seikatsu","english":"Re:ZERO -Starting Life in Another World-"},"coverImage":{"extraLarge":"https://img/20996.jpg"},"format":"TV","status":"FINISHED","seasonYear":2016,"episodes":25,"description":"Subaru.","genres":["Drama"]}}}`)
+	}))
+	defer srv.Close()
+
+	page, err := newTestProvider(srv).Search(context.Background(), "20996", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sent, "Media(id:") || !strings.Contains(sent, `"id":20996`) {
+		t.Errorf("query = %s", sent)
+	}
+	if len(page.Results) != 1 || page.Results[0].ID != "20996" {
+		t.Fatalf("page = %+v", page)
+	}
+	// Unknown IDs answer with an empty page, not an error.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":{"Media":null}}`)
+	}))
+	defer srv2.Close()
+	page, err = newTestProvider(srv2).Search(context.Background(), "999999", nil)
+	if err != nil || len(page.Results) != 0 {
+		t.Errorf("unknown id: page = %+v err = %v", page, err)
+	}
+}
+
 func TestSearchEmptyQuery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("should not hit upstream")

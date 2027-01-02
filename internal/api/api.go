@@ -375,6 +375,7 @@ func New() http.Handler {
 	mux.HandleFunc("GET /api/providers", s.handleProviders)
 	mux.HandleFunc("GET /api/search", s.handleUnifiedSearch)
 	mux.HandleFunc("GET /api/catalog", s.handleUnifiedCatalog)
+	mux.HandleFunc("GET /api/match", s.handleUnifiedMatch)
 
 	// Normalized, provider-selected surface.
 	mux.HandleFunc("GET /api/{provider}/search", s.handleSearch)
@@ -606,7 +607,7 @@ func buildUnified(q string, names []string, pages map[string]provider.SearchPage
 			continue
 		}
 		for idx, r := range pg.Results {
-			key := titlematch.Norm(r.Title)
+			key := titlematch.GroupKey(r.Title)
 			if key == "" {
 				key = strings.ToLower(strings.TrimSpace(r.ID))
 			}
@@ -810,6 +811,102 @@ func (s *server) handleUnifiedCatalog(w http.ResponseWriter, r *http.Request) {
 		resp["errors"] = errs
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// isDataProvider reports whether name is metadata-only (no playable streams).
+func (s *server) isDataProvider(name string) bool {
+	p, ok := s.providers[name]
+	if !ok {
+		return false
+	}
+	for _, c := range p.Info().Capabilities {
+		if c == "metadata" {
+			return true
+		}
+	}
+	return false
+}
+
+// titleMatchScore scores query against a unified group. Canonical group-key
+// equality scores 100, then strict Score, then PrefixScore as a last resort.
+func titleMatchScore(query string, r *unifiedResult) int {
+	qk := titlematch.GroupKey(query)
+	score := func(candidate string) int {
+		if qk != "" && titlematch.GroupKey(candidate) == qk {
+			return 100
+		}
+		if sc := titlematch.Score(query, candidate); sc >= 50 {
+			return sc
+		}
+		return titlematch.PrefixScore(query, candidate)
+	}
+	best := score(r.Title)
+	for _, p := range r.Providers {
+		if sc := score(p.Title); sc > best {
+			best = sc
+		}
+	}
+	return best
+}
+
+// findUnifiedMatch picks the best group for title from unified results.
+// Groups carrying a playable provider win ties over metadata-only groups.
+func (s *server) findUnifiedMatch(title string, results []*unifiedResult) *unifiedResult {
+	hasStream := func(r *unifiedResult) bool {
+		for name := range r.Providers {
+			if !s.isDataProvider(name) {
+				return true
+			}
+		}
+		return false
+	}
+	var best *unifiedResult
+	bestScore := 0
+	for _, r := range results {
+		sc := titleMatchScore(title, r)
+		if sc < 45 {
+			continue
+		}
+		if best == nil || sc > bestScore || (sc == bestScore && hasStream(r) && !hasStream(best)) {
+			best, bestScore = r, sc
+		}
+	}
+	return best
+}
+
+// handleUnifiedMatch searches every provider and returns the single best
+// unified group for title (or null), preferring groups that carry a streaming
+// provider. Detail pages use it to resolve a metadata-provider title to every
+// playable source in one backend call.
+func (s *server) handleUnifiedMatch(w http.ResponseWriter, r *http.Request) {
+	title := strings.TrimSpace(r.URL.Query().Get("title"))
+	if title == "" {
+		writeErr(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if len(title) > 200 {
+		writeErr(w, http.StatusBadRequest, "title is too long (max 200 chars)")
+		return
+	}
+	opts := r.URL.Query()
+	matchOpts := make(url.Values, len(opts)+2)
+	for k, vs := range opts {
+		matchOpts[k] = vs
+	}
+	matchOpts.Set("page", "1")
+	matchOpts.Set("per_page", "50")
+	names := s.selectProviders(opts.Get("providers"))
+	if len(names) == 0 {
+		writeErr(w, http.StatusBadRequest, "no known providers selected")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	pages, _, _ := s.fetchPages(ctx, names, func(ctx context.Context, name string, p provider.Provider) (provider.SearchPage, error) {
+		return s.cachedSearch(ctx, name, p, title, matchOpts)
+	})
+	results := buildUnified(title, names, pages)
+	writeJSON(w, http.StatusOK, map[string]any{"match": s.findUnifiedMatch(title, results)})
 }
 
 func (s *server) handleProviderCatalog(w http.ResponseWriter, r *http.Request) {

@@ -47,7 +47,7 @@ const (
 )
 
 var (
-	errOriginDead = errors.New("jikan: origin unreachable (circuit breaker)")
+	errOriginDead = errors.New("origin unreachable — retrying in a few minutes")
 	breaker       struct {
 		sync.Mutex
 		fails     int

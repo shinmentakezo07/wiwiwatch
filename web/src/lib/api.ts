@@ -73,6 +73,11 @@ export const api = {
       signal,
     ).then(cleanUnifiedPage),
 
+  match: (title: string, signal?: AbortSignal) =>
+    getJSON<{ match: UnifiedResult | null }>(`/api/match${query({ title })}`, signal).then((r) => ({
+      match: r.match ? cleanResult(r.match) : null,
+    })),
+
   episodes: (
     provider: string,
     animeId: string,

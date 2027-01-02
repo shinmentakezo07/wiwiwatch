@@ -17,6 +17,7 @@ import (
 
 type fakeProvider struct {
 	name     string
+	caps     []string
 	page     provider.SearchPage
 	err      error
 	calls    int32
@@ -26,7 +27,11 @@ type fakeProvider struct {
 }
 
 func (f *fakeProvider) Info() provider.Info {
-	return provider.Info{Name: f.name, Capabilities: []string{"search"}}
+	caps := f.caps
+	if len(caps) == 0 {
+		caps = []string{"search"}
+	}
+	return provider.Info{Name: f.name, Capabilities: caps}
 }
 
 func (f *fakeProvider) Search(context.Context, string, url.Values) (provider.SearchPage, error) {
@@ -242,6 +247,95 @@ func TestUnifiedSearchGroupsAndErrors(t *testing.T) {
 	}
 }
 
+func TestUnifiedSearchGroupsCanonicalTitleVariants(t *testing.T) {
+	a := &fakeProvider{name: "meta", caps: []string{"search", "metadata"}, page: provider.SearchPage{
+		Results: []provider.SearchResult{
+			{ID: "1", Title: "Attack on Titan 2nd Season", Image: "https://img/meta.jpg"},
+			{ID: "2", Title: "Naruto: Shippuden"},
+		},
+	}}
+	b := &fakeProvider{name: "stream", page: provider.SearchPage{
+		Results: []provider.SearchResult{
+			{ID: "aot-s2", Title: "Attack on Titan Season 2"},
+			{ID: "naruto", Title: "Naruto"},
+			{ID: "naruto-dub", Title: "NARUTO (Dub)"},
+		},
+	}}
+	results := buildUnified("attack on titan 2nd season", []string{"meta", "stream"}, map[string]provider.SearchPage{
+		"meta": a.page, "stream": b.page,
+	})
+	if len(results) != 3 {
+		t.Fatalf("want 3 groups, got %d: %+v", len(results), results)
+	}
+	aot := results[0]
+	if len(aot.Providers) != 2 || aot.Providers["meta"].ID != "1" || aot.Providers["stream"].ID != "aot-s2" {
+		t.Errorf("aot group = %+v", aot)
+	}
+	if aot.NormalizedTitle != "attack on titan season 2" {
+		t.Errorf("normalizedTitle = %q", aot.NormalizedTitle)
+	}
+	// "Naruto" and provider-qualified "NARUTO (Dub)" merge; Shippuden stays separate.
+	narutoGroups := 0
+	for _, r := range results {
+		if r.NormalizedTitle == "naruto" {
+			narutoGroups++
+			if len(r.Providers) != 1 || r.Providers["stream"].ID != "naruto" {
+				t.Errorf("naruto group = %+v", r)
+			}
+		}
+	}
+	if narutoGroups != 1 {
+		t.Errorf("naruto groups = %d, want 1: %+v", narutoGroups, results)
+	}
+}
+
+func TestUnifiedMatchPrefersStreamingAndMergesProviders(t *testing.T) {
+	meta := &fakeProvider{name: "anilist", caps: []string{"search", "metadata"}, page: provider.SearchPage{
+		Results: []provider.SearchResult{{ID: "20", Title: "Attack on Titan 2nd Season"}},
+	}}
+	stream := &fakeProvider{name: "aniyan", page: provider.SearchPage{
+		Results: []provider.SearchResult{
+			{ID: "aot-s1", Title: "Attack on Titan"},
+			{ID: "aot-s2", Title: "Attack on Titan Season 2"},
+		},
+	}}
+	s := &server{
+		providers:   map[string]provider.Provider{"anilist": meta, "aniyan": stream},
+		searchCache: cache.New[provider.SearchPage](500, searchCacheTTL),
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/match?title=Attack+on+Titan+2nd+Season", nil)
+	s.handleUnifiedMatch(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Match *unifiedResult `json:"match"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Match == nil {
+		t.Fatal("match = nil")
+	}
+	if got.Match.Providers["anilist"].ID != "20" || got.Match.Providers["aniyan"].ID != "aot-s2" {
+		t.Errorf("match providers = %+v", got.Match.Providers)
+	}
+	if len(got.Match.Providers) != 2 {
+		t.Errorf("season 1 should not merge into season 2: %+v", got.Match.Providers)
+	}
+	// No strict/prefix match -> null.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/match?title=Unrelated+Show", nil)
+	s.handleUnifiedMatch(rec, req)
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Match != nil {
+		t.Errorf("unrelated match = %+v", got.Match)
+	}
+}
+
 func TestSearchCache(t *testing.T) {
 	f := &fakeProvider{name: "fake", page: provider.SearchPage{Results: []provider.SearchResult{{ID: "1", Title: "Naruto"}}, Page: 1}}
 	s := &server{providers: map[string]provider.Provider{"fake": f}, searchCache: cache.New[provider.SearchPage](500, searchCacheTTL)}
@@ -364,7 +458,7 @@ func TestEpisodesEnrichedWithAniListThumbnails(t *testing.T) {
 
 func TestBadURLsRejected(t *testing.T) {
 	h := New()
-	for _, path := range []string{"/api/hls?url=javascript:alert(1)", "/api/aniwatch/stream?url=ftp://x", "/api/aniwatch/episodes/abc", "/api/aniwatch/servers/1;2", "/api/aniyan/search", "/api/reanime/search?q=", "/api/search"} {
+	for _, path := range []string{"/api/hls?url=javascript:alert(1)", "/api/aniwatch/stream?url=ftp://x", "/api/aniwatch/episodes/abc", "/api/aniwatch/servers/1;2", "/api/aniyan/search", "/api/reanime/search?q=", "/api/search", "/api/match"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusBadRequest {

@@ -3,7 +3,17 @@
 // stand in for another.
 package titlematch
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+var (
+	// Provider-only qualifiers appended to otherwise identical titles.
+	qualifierRe = regexp.MustCompile(`(?i)\((?:dub|sub|tv|uncensored|uncut|english|japanese|multi\s*sub|multi\s*dub)\)`)
+	ordinalRe   = regexp.MustCompile(`\b([0-9]+)(?:st|nd|rd|th)\s+season\b`)
+	shortSRe    = regexp.MustCompile(`\bs([0-9]{1,2})\b`)
+)
 
 // Norm lowercases and reduces a title to space-separated alphanumeric tokens.
 func Norm(s string) string {
@@ -17,6 +27,26 @@ func Norm(s string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// GroupKey returns the canonical dedupe key for unified search/catalog rows.
+// On top of Norm it ignores common provider-only qualifiers ("(Dub)", "(TV)")
+// and canonicalizes season spellings ("2nd Season", "S2" → "season 2",
+// "&" → "and") so differently worded listings of one show share a group.
+func GroupKey(s string) string {
+	s = strings.ReplaceAll(s, "&", " and ")
+	s = qualifierRe.ReplaceAllString(s, " ")
+	n := Norm(s)
+	n = ordinalRe.ReplaceAllString(n, "season $1")
+	n = shortSRe.ReplaceAllString(n, "season $1")
+	// Re-run Norm so the substituted tokens are cleaned up consistently.
+	return Norm(n)
+}
+
+// Same reports whether two titles belong to the same unified group.
+func Same(a, b string) bool {
+	ka := GroupKey(a)
+	return ka != "" && ka == GroupKey(b)
 }
 
 // PrefixScore is a low-priority match for titles that start with the query

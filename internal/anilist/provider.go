@@ -68,15 +68,43 @@ const searchQuery = `query ($page:Int,$perPage:Int,$search:String,$sort:[MediaSo
 }`
 
 func (p *Provider) Search(ctx context.Context, q string, opts url.Values) (provider.SearchPage, error) {
-	if strings.TrimSpace(q) == "" {
+	q = strings.TrimSpace(q)
+	if q == "" {
 		return provider.SearchPage{}, nil
+	}
+	// Pure-numeric queries are AniList media IDs: resolve directly so a direct
+	// detail URL (/anime/anilist/<id>) can hydrate its metadata and find streamers.
+	if id, err := strconv.Atoi(q); err == nil {
+		return p.searchByID(ctx, id)
 	}
 	page, perPage := provider.PageOpts(opts, 50)
 	vars := map[string]any{
-		"page": page, "perPage": perPage, "search": strings.TrimSpace(q),
+		"page": page, "perPage": perPage, "search": q,
 		"sort": []string{"SEARCH_MATCH"},
 	}
 	return p.runPage(ctx, searchQuery, vars, page)
+}
+
+const byIDQuery = `query ($id:Int){ Media(id:$id){ ` + mediaFields + ` } }`
+
+// searchByID answers a numeric query with the single media for that AniList ID.
+func (p *Provider) searchByID(ctx context.Context, id int) (provider.SearchPage, error) {
+	var out struct {
+		Media *mediaT `json:"Media"`
+	}
+	if err := p.C.Query(ctx, byIDQuery, map[string]any{"id": id}, &out); err != nil {
+		return provider.SearchPage{}, err
+	}
+	if out.Media == nil {
+		return provider.SearchPage{Page: 1, PerPage: 1}, nil
+	}
+	return provider.SearchPage{
+		Results:    []provider.SearchResult{toResult(*out.Media)},
+		Page:       1,
+		PerPage:    1,
+		Total:      1,
+		TotalPages: 1,
+	}, nil
 }
 
 func (p *Provider) Catalog(ctx context.Context, section string, opts url.Values) (provider.SearchPage, error) {
